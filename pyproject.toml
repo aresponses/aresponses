@@ -62,6 +62,9 @@ asyncio_mode = "strict"
 asyncio_default_fixture_loop_scope = "function"
 filterwarnings = ["error"]
 
+[tool.ruff.format]
+exclude = ["*.md"]  # leave hand-written README examples alone
+
 [tool.ruff.lint]
 extend-select = ["I", "UP", "B", "C4", "PT", "SIM", "RUF", "ASYNC"]
 extend-ignore = [

@@ -1,54 +1,43 @@
+
+
 # aresponses
 
 [![image](https://img.shields.io/pypi/v/aresponses.svg)](https://pypi.org/project/aresponses/)
 [![image](https://img.shields.io/pypi/pyversions/aresponses.svg)](https://pypi.org/project/aresponses/)
 [![build status](https://github.com/aresponses/aresponses/actions/workflows/ci.yaml/badge.svg)](https://github.com/aresponses/aresponses/actions/workflows/ci.yaml)
 
-An asyncio testing server for mocking external services called with `aiohttp`.
 
-aresponses starts a real `aiohttp` web server and points every `aiohttp` client
-request at it, so your code runs its full HTTP stack against responses you define.
+an asyncio testing server for mocking external services
 
 ## Features
  - Fast mocks using actual network connections
- - Works with code you can't change: hardcoded URLs, sessions created anywhere
- - Allows mocking some types of network issues
- - Use regular expression matching for domain, path, method, or body
- - Works with https requests as well (by switching them to http requests)
- - Works with callables
- - Clear errors when a request doesn't match any route
-
-## Installation
-
-```bash
-pip install aresponses
-```
-
-Requires Python >= 3.11 and aiohttp >= 3.9. The `aresponses` pytest fixture is
-registered automatically and runs on [pytest-asyncio](https://github.com/pytest-dev/pytest-asyncio).
-
+ - allows mocking some types of network issues
+ - use regular expression matching for domain, path, method, or body
+ - works with https requests as well (by switching them to http requests)
+ - works with callables
+ 
 ## Usage
 
 Add routes and responses via the `aresponses.add` method:
 
 ```python
 def add(
-    host_pattern=ANY,
-    path_pattern=ANY,
-    method_pattern=ANY,
-    response="",
-    *,
-    route=None,
-    body_pattern=ANY,
-    match_querystring=False,
-    repeat=1,
-): ...
+    host_pattern=ANY, 
+    path_pattern=ANY, 
+    method_pattern=ANY, 
+    response="", 
+    *, 
+    route=None, 
+    body_pattern=ANY, 
+    match_querystring=False, 
+    repeat=1
+    )
 ```
 
 When a request is received the first matching response will be returned
 and removed from the routing table.  The `response` argument can be
-a string, bytes, dict or list (json), `aresponses.Response`, or a
-(sync or async) callable that takes the request and returns any of those.
+either a string, Response, dict, or list.  Use `aresponses.Response`
+when you need to do something more complex.
 
 
 **Note that version >=2.0 requires explicit assertions!**
@@ -56,13 +45,13 @@ a string, bytes, dict or list (json), `aresponses.Response`, or a
 @pytest.mark.asyncio
 async def test_simple(aresponses):
     aresponses.add("google.com", "/api/v1/", "GET", response="OK")
-    aresponses.add("foo.com", "/", "get", aresponses.Response(text="error", status=500))
+    aresponses.add('foo.com', '/', 'get', aresponses.Response(text='error', status=500))
 
     async with aiohttp.ClientSession() as session:
         async with session.get("http://google.com/api/v1/") as response:
             text = await response.text()
             assert text == "OK"
-
+        
         async with session.get("https://foo.com") as response:
             text = await response.text()
             assert text == "error"
@@ -81,13 +70,9 @@ the routes defined were not used up.
 - `aresponses.assert_called_in_order` - Raises `UnorderedRouteCallError`
 if the routes weren't called in the order they were defined.
 - `aresponses.assert_all_requests_matched` - Raises `NoRouteFoundError`
-if any requests were made that didn't match to a route.
-
-A request that matches no route raises `aresponses.errors.UnmatchedRequestError`
-in the client, naming the request and listing the remaining routes. It
-subclasses aiohttp's `ServerDisconnectedError`, so code that handles dropped
-connections still does. A warning is logged too, in case your code swallows
-the error; the assertions above will still catch it.
+if any requests were made that didn't match to a route.  It's likely
+but not guaranteed that your code will throw an exception in this
+situation before the assertion is reached.
 
 Instead of calling these individually, **it's recommended to call
 `aresponses.assert_plan_strictly_followed()` at the end of each test as
@@ -100,9 +85,10 @@ be either strings (exact match) or regular expressions.
 
 The repeat argument permits a route to be used multiple times.
 
-To blanket mock a service without caring how many times it's called, use
-`repeat=math.inf`. The assertions treat such a route as used once it has been
-called at least once.
+If you want to just blanket mock a service, without concern for how many
+times its called, you could set repeat to a large number and not call
+`aresponses.assert_plan_strictly_followed` or
+`arespones.assert_no_unused_routes`.
 
 ```python
 @pytest.mark.asyncio
@@ -147,7 +133,6 @@ and always return 500.
 ```python
 import math
 
-
 @pytest.mark.asyncio
 async def test_handler(aresponses):
     def break_everything(request):
@@ -161,65 +146,12 @@ async def test_handler(aresponses):
 ```
 
 
-#### Simulating failures
-
-```python
-import asyncio
-import math
-
-import aiohttp
-
-# an error response from the service: return one explicitly,
-# shaped like the real service's error body
-aresponses.add(
-    "api.foo.com",
-    response=aresponses.Response(
-        status=503, headers={"Retry-After": "1"}, text='{"error": "busy"}'
-    ),
-)
-
-
-# a timeout: respond slower than the client's timeout
-async def slow(request):
-    await asyncio.sleep(10)
-
-
-aresponses.add("api.foo.com", response=slow)
-
-
-# a connection error (refused, DNS, ...): raise it in a handler
-def refuse(request):
-    raise aiohttp.ClientConnectionError("connection refused")
-
-
-aresponses.add("api.foo.com", response=refuse)
-
-# a malformed or truncated response
-aresponses.add(
-    "api.foo.com",
-    response=aresponses.RawResponse(
-        b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\npartial"
-    ),
-)
-
-# a dropped connection. Newer aiohttp versions retry idempotent requests
-# (GET, PUT, ...) once after `ServerDisconnectedError` or `ClientOSError`,
-# so allow repeats when simulating those.
-aresponses.add("api.foo.com", response=aresponses.RawResponse(b""), repeat=math.inf)
-```
-
-Any exception raised by a handler is re-raised where your code made the
-request, with its original traceback. So a bug in a mock handler fails the test
-instead of looking like a server error. To simulate the service crashing,
-return a 500 explicitly. Real servers reached through `passthrough`
-(including your own app under test) return their own responses unchanged.
-
 #### Passthrough
 Pass `aresponses.passthrough` into the response argument to allow a
 request to bypass mocking.
 
 ```python
-aresponses.add("example.com", "/", "get", aresponses.passthrough)
+    aresponses.add('example.com', '/', 'get', aresponses.passthrough)
 ```
 
 #### Inspecting history
@@ -246,6 +178,8 @@ async def test_history(aresponses):
 
 #### Context manager usage
 ```python
+import asyncio
+
 import aiohttp
 import pytest
 import aresponses
@@ -253,76 +187,56 @@ import aresponses
 
 @pytest.mark.asyncio
 async def test_foo():
-    async with aresponses.ResponsesMockServer() as arsps:
-        arsps.add("foo.com", "/", "get", "hi there!!")
-        arsps.add(arsps.ANY, "/", "get", arsps.Response(text="hey!"))
-
-        async with aiohttp.ClientSession() as session:
-            async with session.get("http://foo.com") as response:
-                assert await response.text() == "hi there!!"
-
-            async with session.get("https://google.com") as response:
-                assert await response.text() == "hey!"
-
-        arsps.assert_plan_strictly_followed()
+    loop = asyncio.get_running_loop()
+    async with aresponses.ResponsesMockServer(loop=loop) as arsps:
+        arsps.add('foo.com', '/', 'get', 'hi there!!')
+        arsps.add(arsps.ANY, '/', 'get', arsps.Response(text='hey!'))
+        
+        async with aiohttp.ClientSession(loop=loop) as session:
+            async with session.get('http://foo.com') as response:
+                text = await response.text()
+                assert text == 'hi there!!'
+            
+            async with session.get('https://google.com') as response:
+                text = await response.text()
+                assert text == 'hey!'
+        
 ```
 
-#### Testing your own aiohttp app with [pytest-aiohttp](https://github.com/aio-libs/pytest-aiohttp)
+#### working with [pytest-aiohttp](https://github.com/aio-libs/pytest-aiohttp)
 
-pytest-aiohttp runs on pytest-asyncio, so its fixtures (`aiohttp_client`, etc.)
-work alongside the `aresponses` fixture with no extra setup.
-
-aresponses intercepts *every* aiohttp request, including the ones the test
-client sends to your app's local test server. Let those through with
-`add_local_passthrough()`:
-
-```python
-@pytest.mark.asyncio
-async def test_my_app(aiohttp_client, aresponses):
-    aresponses.add_local_passthrough(repeat=1)
-    aresponses.add("api.github.com", "/user", "get", {"login": "octocat"})
-
-    client = await aiohttp_client(make_app())
-    response = await client.get("/whoami")
-    assert await response.text() == "octocat"
-    aresponses.assert_plan_strictly_followed()
-```
+pytest-aiohttp fixtures like `aiohttp_client` work alongside the `aresponses`
+fixture. aresponses intercepts requests to your local test server too, so let
+them through with `aresponses.add_local_passthrough()`.
 
 ## Contributing
 
-  - Install [uv](https://docs.astral.sh/uv/), clone the repo, and run `make init`.
-  - Make some cool changes.
-  - Run `make check` (autoformat, lint, typecheck, test) and open a pull request.
+### Dev environment setup
+  - install [uv](https://docs.astral.sh/uv/)
+  - `git clone` the repo and `cd` into it.
+  - `make init` - creates the virtual environment and installs all the requirements
+  
+### Submitting a feature request  
+  - **`git checkout -b my-feature-branch`** 
+  - **make some cool changes**
+  - **`make check`** - autoformat, lint, typecheck, and test
+  - **create pull request**
 
-### Releasing
-  - `gh release create vX.Y.Z --generate-notes`. CI publishes to PyPI.
+### Updating package on pypi
+  - `gh release create vX.Y.Z --generate-notes` - CI publishes to pypi
 
 
 ## Changelog
 
 #### 3.1.0
-- feature: requests that match no route raise `UnmatchedRequestError` naming the
-  request and the remaining routes, instead of a bare "Server disconnected" (#84).
-  It subclasses `ServerDisconnectedError`, so existing error handling is unaffected.
-- feature: exceptions raised in mock handlers are re-raised where the request
-  was made, with the original traceback, instead of becoming a 500 response
-  with the traceback in its body. Raise e.g. `aiohttp.ClientConnectionError`
-  in a handler to simulate connection failures.
-- drop support for Python < 3.11, aiohttp < 3.9, pytest-asyncio < 0.23
-- fix: `repeat=math.inf` routes no longer always fail `assert_plan_strictly_followed`;
-  they count as used once called
-- fix: `body_pattern` no longer errors on non-UTF-8 request bodies
-- fix: `add_local_passthrough` matches `localhost`, `[::1]` and all of `127.x.x.x`,
-  and no longer matches hosts that merely start with `127.0.0.1`
-- fix: repeated request headers (e.g. two `X-Value` headers) are preserved (#88)
-- fix: passthrough works with all HTTP methods and keeps the upstream status
-  reason and response headers (e.g. multiple `Set-Cookie`)
-- fix: passthrough on aiohttp 3.9 with recent yarl
-- fix: `asyncio.iscoroutinefunction` deprecation (removed in Python 3.16)
-- feature: callables may return a string, bytes, dict, or list, not just a `Response`
-- feature: `ResponsesMockServer()` no longer needs a `loop` argument
-- feature: type hints (`py.typed`)
-- docs: pytest-aiohttp works out of the box; drop the `loop` fixture workarounds (#82, #85)
+- feature: requests that don't match a route raise `UnmatchedRequestError` (a
+  `ServerDisconnectedError` subclass) describing the request and remaining routes (#84)
+- feature: exceptions raised in a custom handler are raised in the client instead
+  of returning a 500
+- fix: preserve repeated request headers (#88)
+- fix: `repeat=math.inf` routes no longer fail `assert_no_unused_routes` once used
+- fix: passthrough keeps response headers and supports all http methods
+- drop support for python < 3.11 and aiohttp < 3.9
 
 #### 3.0.0
 - fix: start using `asyncio.get_running_loop()` instead of `event_loop` per the error:
