@@ -1,5 +1,6 @@
 import asyncio
 import inspect
+import itertools
 import logging
 import math
 import re
@@ -32,7 +33,8 @@ logger = logging.getLogger(__name__)
 Handler = Callable[[BaseRequest], Any]
 ResponseSpec = str | bytes | dict | list | StreamResponse | Handler
 
-_NO_ROUTE_HEADER = "AResponsesNoRoute"
+# marks a mock response the patched client should turn into a stored exception
+_CLIENT_ERROR_HEADER = "AResponsesClientError"
 
 # headers describing the passthrough connection itself, not the content
 _HOP_BY_HOP_HEADERS = {
@@ -139,6 +141,8 @@ class ResponsesMockServer(BaseTestServer):
         self._unmatched_requests: list[BaseRequest] = []
         self._first_unordered_route: Route | None = None
         self._history: list[RoutingLog] = []
+        self._client_errors: dict[str, Exception] = {}
+        self._client_error_ids = itertools.count()
         super().__init__(host=host, **kwargs)
 
     async def _make_runner(self, debug: bool = True, **kwargs: Any) -> ServerRunner:
@@ -146,24 +150,45 @@ class ResponsesMockServer(BaseTestServer):
         return ServerRunner(srv, debug=debug, **kwargs)
 
     async def _handler(self, request: BaseRequest) -> StreamResponse:
-        route, response = await self._find_response(request)
+        route = response = None
+        error: Exception | None = None
+        try:
+            route, spec = await self._find_route(request)
+            if route is None:
+                error = self._unmatched_error(request)
+            else:
+                response = await self._prepare_response(request, spec)
+        except Exception as e:  # noqa: BLE001 - re-raised in the client
+            # a bug in the mock (or simulated failure): raise it in the test
+            logger.warning("aresponses: mock handler raised %r", e)
+            error = e
         # ensures the request content is loaded even if the handler didn't
         # need it. This makes it available in`aresponses.history`
         await request.read()
         self._history.append(RoutingLog(request, route, response))
-        if response is None:
-            return self._no_route_response(request)
+        if error is not None:
+            return self._client_error_response(error)
+        assert response is not None
         return response
 
-    def _no_route_response(self, request: BaseRequest) -> web.Response:
+    def _unmatched_error(self, request: BaseRequest) -> UnmatchedRequestError:
         routes = "\n".join(f"  {route}" for route, _ in self._responses) or "  (none)"
         message = (
             f"aresponses: no route matched {_describe(request)}\n"
             f"Remaining routes:\n{routes}"
         )
         logger.warning(message)
-        # the patched client turns this into an `UnmatchedRequestError`
-        return self.Response(status=500, text=message, headers={_NO_ROUTE_HEADER: "1"})
+        return UnmatchedRequestError(message)
+
+    def _client_error_response(self, error: Exception) -> web.Response:
+        """A response the patched client turns back into `error`."""
+        error_id = str(next(self._client_error_ids))
+        self._client_errors[error_id] = error
+        return self.Response(
+            status=500,
+            text=f"aresponses: {error!r}",
+            headers={_CLIENT_ERROR_HEADER: error_id},
+        )
 
     def add(
         self,
@@ -214,9 +239,9 @@ class ResponsesMockServer(BaseTestServer):
     def add_local_passthrough(self, repeat: float = INFINITY) -> None:
         self.add(host_pattern=self.LOCALHOST, repeat=repeat, response=self.passthrough)
 
-    async def _find_response(
+    async def _find_route(
         self, request: BaseRequest
-    ) -> tuple[Route | None, StreamResponse | None]:
+    ) -> tuple[Route | None, ResponseSpec]:
         for i, (route, response) in enumerate(self._responses):
             if not await route.matches(request):
                 continue
@@ -232,10 +257,10 @@ class ResponsesMockServer(BaseTestServer):
             if i > 0 and self._first_unordered_route is None:
                 self._first_unordered_route = route
 
-            return route, await self._prepare_response(request, response)
+            return route, response
 
         self._unmatched_requests.append(request)
-        return None, None
+        return None, ""
 
     async def _prepare_response(
         self, request: BaseRequest, response: ResponseSpec
@@ -333,15 +358,15 @@ class ResponsesMockServer(BaseTestServer):
 
         ClientRequest.__init__ = new_init  # ty: ignore[invalid-assignment]
 
-        # raise a descriptive error in the client when no route matched
+        # raise errors from the mock server (e.g. no route matched) in the client
         self._old_start = ClientResponse.start
 
         async def new_start(_self, connection):
             response = await self._old_start(_self, connection)
-            if _NO_ROUTE_HEADER in _self.headers:
-                message = (await _self.read()).decode()
+            error_id = _self.headers.get(_CLIENT_ERROR_HEADER)
+            if error_id is not None:
                 _self.close()
-                raise UnmatchedRequestError(message)
+                raise self._client_errors.pop(error_id)
             return response
 
         ClientResponse.start = new_start  # ty: ignore[invalid-assignment]

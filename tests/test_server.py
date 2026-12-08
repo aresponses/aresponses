@@ -586,3 +586,86 @@ async def test_body_pattern_with_binary_body(aresponses):
 def test_localhost_pattern(host, expected):
     pattern = aresponses_mod.ResponsesMockServer.LOCALHOST
     assert bool(pattern.search(host)) is expected
+
+
+@pytest.mark.asyncio
+async def test_handler_exception_is_raised_in_client(aresponses, caplog):
+    def broken_mock(request):
+        raise ValueError("typo in my mock")
+
+    aresponses.add("foo.com", response=broken_mock)
+
+    async with aiohttp.ClientSession() as session:
+        with pytest.raises(ValueError, match="typo in my mock") as exc_info:
+            await session.get("http://foo.com")
+
+    assert any(entry.name == "broken_mock" for entry in exc_info.traceback)
+    assert "typo in my mock" in caplog.text
+    assert aresponses.history[0].route is not None
+    assert aresponses.history[0].response is None
+    aresponses.assert_plan_strictly_followed()
+
+
+@pytest.mark.asyncio
+async def test_unsupported_response_type_is_raised_in_client(aresponses):
+    aresponses.add("foo.com", response=lambda request: 42)
+
+    async with aiohttp.ClientSession() as session:
+        with pytest.raises(TypeError, match="unsupported response type"):
+            await session.get("http://foo.com")
+
+
+@pytest.mark.asyncio
+async def test_simulate_connection_error(aresponses):
+    def refuse(request):
+        raise aiohttp.ClientConnectionError("connection refused")
+
+    aresponses.add("foo.com", response=refuse)
+
+    async with aiohttp.ClientSession() as session:
+        with pytest.raises(aiohttp.ClientConnectionError, match="connection refused"):
+            await session.get("http://foo.com")
+
+    aresponses.assert_plan_strictly_followed()
+
+
+@pytest.mark.asyncio
+async def test_simulate_dropped_connection(aresponses):
+    # newer aiohttp retries idempotent requests once after a dropped connection
+    aresponses.add(
+        "foo.com", response=aresponses.RawResponse(b""), repeat=aresponses.INFINITY
+    )
+
+    async with aiohttp.ClientSession() as session:
+        with pytest.raises(ServerDisconnectedError, match="Server disconnected"):
+            await session.get("http://foo.com")
+
+    aresponses.assert_plan_strictly_followed()
+
+
+@pytest.mark.asyncio
+async def test_passthrough_to_unreachable_host_raises_real_error(
+    aresponses, unused_tcp_port
+):
+    aresponses.add_local_passthrough()
+    url = f"http://127.0.0.1:{unused_tcp_port}/"
+
+    async with aiohttp.ClientSession() as session:
+        with pytest.raises(aiohttp.ClientConnectorError, match="Cannot connect"):
+            await session.get(url)
+
+
+@pytest.mark.asyncio
+async def test_real_app_error_passes_through_as_500(aresponses):
+    async def crash(request):
+        raise ValueError("real service bug")
+
+    app = web.Application()
+    app.router.add_get("/", crash)
+    async with AiohttpTestServer(app) as server:
+        aresponses.add_local_passthrough(repeat=1)
+        async with aiohttp.ClientSession() as session:
+            async with session.get(server.make_url("/")) as response:
+                assert response.status == 500
+
+    aresponses.assert_plan_strictly_followed()

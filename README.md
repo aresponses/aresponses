@@ -161,6 +161,59 @@ async def test_handler(aresponses):
 ```
 
 
+#### Simulating failures
+
+```python
+import asyncio
+import math
+
+import aiohttp
+
+# an error response from the service: return one explicitly,
+# shaped like the real service's error body
+aresponses.add(
+    "api.foo.com",
+    response=aresponses.Response(
+        status=503, headers={"Retry-After": "1"}, text='{"error": "busy"}'
+    ),
+)
+
+
+# a timeout: respond slower than the client's timeout
+async def slow(request):
+    await asyncio.sleep(10)
+
+
+aresponses.add("api.foo.com", response=slow)
+
+
+# a connection error (refused, DNS, ...): raise it in a handler
+def refuse(request):
+    raise aiohttp.ClientConnectionError("connection refused")
+
+
+aresponses.add("api.foo.com", response=refuse)
+
+# a malformed or truncated response
+aresponses.add(
+    "api.foo.com",
+    response=aresponses.RawResponse(
+        b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\npartial"
+    ),
+)
+
+# a dropped connection. Newer aiohttp versions retry idempotent requests
+# (GET, PUT, ...) once after `ServerDisconnectedError` or `ClientOSError`,
+# so allow repeats when simulating those.
+aresponses.add("api.foo.com", response=aresponses.RawResponse(b""), repeat=math.inf)
+```
+
+Any exception raised by a handler is re-raised where your code made the
+request, with its original traceback. So a bug in a mock handler fails the test
+instead of looking like a server error. To simulate the service crashing,
+return a 500 explicitly. Real servers reached through `passthrough`
+(including your own app under test) return their own responses unchanged.
+
 #### Passthrough
 Pass `aresponses.passthrough` into the response argument to allow a
 request to bypass mocking.
@@ -251,6 +304,10 @@ async def test_my_app(aiohttp_client, aresponses):
 - feature: requests that match no route raise `UnmatchedRequestError` naming the
   request and the remaining routes, instead of a bare "Server disconnected" (#84).
   It subclasses `ServerDisconnectedError`, so existing error handling is unaffected.
+- feature: exceptions raised in mock handlers are re-raised where the request
+  was made, with the original traceback, instead of becoming a 500 response
+  with the traceback in its body. Raise e.g. `aiohttp.ClientConnectionError`
+  in a handler to simulate connection failures.
 - drop support for Python < 3.11, aiohttp < 3.9, pytest-asyncio < 0.23
 - fix: `repeat=math.inf` routes no longer always fail `assert_plan_strictly_followed`;
   they count as used once called
