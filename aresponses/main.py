@@ -81,6 +81,7 @@ class Route:
         self.body_pattern = body_pattern
         self.match_querystring = match_querystring
         self.repeat = repeat
+        self.calls = 0
 
     async def matches(self, request: BaseRequest) -> bool:
         path_to_match = request.path_qs if self.match_querystring else request.path
@@ -95,7 +96,8 @@ class Route:
             return False
 
         return self.body_pattern == ANY or _text_matches_pattern(
-            self.body_pattern, await request.text()
+            self.body_pattern,
+            (await request.read()).decode(request.charset or "utf-8", "replace"),
         )
 
     def __str__(self):
@@ -130,13 +132,12 @@ class ResponsesMockServer(BaseTestServer):
     Response = web.Response
     RawResponse = RawResponse
     INFINITY = math.inf
-    LOCALHOST = re.compile(r"127\.0\.0\.1:?\d{0,5}")
+    LOCALHOST = re.compile(r"^(127(\.\d{1,3}){3}|localhost|\[::1\])(:\d+)?$")
 
     def __init__(self, *, host: str = "127.0.0.1", **kwargs: Any):
         self._responses: list[tuple[Route, ResponseSpec]] = []
         self._unmatched_requests: list[BaseRequest] = []
         self._first_unordered_route: Route | None = None
-        self._request_count = 0
         self._history: list[RoutingLog] = []
         super().__init__(host=host, **kwargs)
 
@@ -145,7 +146,6 @@ class ResponsesMockServer(BaseTestServer):
         return ServerRunner(srv, debug=debug, **kwargs)
 
     async def _handler(self, request: BaseRequest) -> StreamResponse:
-        self._request_count += 1
         route, response = await self._find_response(request)
         # ensures the request content is loaded even if the handler didn't
         # need it. This makes it available in`aresponses.history`
@@ -222,6 +222,7 @@ class ResponsesMockServer(BaseTestServer):
                 continue
 
             route.repeat -= 1
+            route.calls += 1
 
             if route.repeat <= 0:
                 del self._responses[i]
@@ -356,9 +357,18 @@ class ResponsesMockServer(BaseTestServer):
         await self.close()
 
     def assert_no_unused_routes(self, ignore_infinite_repeats: bool = False) -> None:
+        """
+        Raise if a route has uses left.
+
+        A `repeat=math.inf` route counts as used once it has been called at least
+        once, or always with `ignore_infinite_repeats=True`.
+        """
         for route, _ in self._responses:
-            if not ignore_infinite_repeats or route.repeat != self.INFINITY:
-                raise UnusedRouteError(f"Unused Route: {route}")
+            if route.repeat == self.INFINITY and (
+                ignore_infinite_repeats or route.calls
+            ):
+                continue
+            raise UnusedRouteError(f"Unused Route: {route}")
 
     def assert_called_in_order(self) -> None:
         if self._first_unordered_route is not None:

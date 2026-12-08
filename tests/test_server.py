@@ -542,3 +542,47 @@ async def test_passthrough_preserves_response(aresponses):
                 assert await response.text() == "created"
 
     aresponses.assert_plan_strictly_followed()
+
+
+@pytest.mark.asyncio
+async def test_infinite_route_is_used_once_called(aresponses):
+    aresponses.add("foo.com", response="hi", repeat=aresponses.INFINITY)
+    with pytest.raises(UnusedRouteError, match=r"foo\.com"):
+        aresponses.assert_plan_strictly_followed()
+    aresponses.assert_no_unused_routes(ignore_infinite_repeats=True)
+
+    async with aiohttp.ClientSession() as session:
+        for _ in range(3):
+            async with session.get("http://foo.com") as response:
+                assert await response.text() == "hi"
+
+    aresponses.assert_plan_strictly_followed()
+
+
+@pytest.mark.asyncio
+async def test_body_pattern_with_binary_body(aresponses):
+    aresponses.add("foo.com", body_pattern=re.compile("apple"), response="hi")
+    aresponses.add("foo.com", response="fallback")
+
+    async with aiohttp.ClientSession() as session:
+        async with session.post("http://foo.com", data=b"\xff\xfe") as response:
+            assert await response.text() == "fallback"
+        async with session.post("http://foo.com", data=b"\xffapple") as response:
+            assert await response.text() == "hi"
+
+
+@pytest.mark.parametrize(
+    ("host", "expected"),
+    [
+        ("127.0.0.1", True),
+        ("127.0.0.1:8080", True),
+        ("localhost:8080", True),
+        ("[::1]:8080", True),
+        ("127.0.0.10:80", True),
+        ("127.0.0.1.foo.com", False),
+        ("foo.com", False),
+    ],
+)
+def test_localhost_pattern(host, expected):
+    pattern = aresponses_mod.ResponsesMockServer.LOCALHOST
+    assert bool(pattern.search(host)) is expected

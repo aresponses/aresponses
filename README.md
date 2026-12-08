@@ -100,10 +100,9 @@ be either strings (exact match) or regular expressions.
 
 The repeat argument permits a route to be used multiple times.
 
-If you want to just blanket mock a service, without concern for how many
-times its called, you could set repeat to a large number and not call
-`aresponses.assert_plan_strictly_followed` or
-`arespones.assert_no_unused_routes`.
+To blanket mock a service without caring how many times it's called, use
+`repeat=math.inf`. The assertions treat such a route as used once it has been
+called at least once.
 
 ```python
 @pytest.mark.asyncio
@@ -253,6 +252,11 @@ async def test_my_app(aiohttp_client, aresponses):
   request and the remaining routes, instead of a bare "Server disconnected" (#84).
   It subclasses `ServerDisconnectedError`, so existing error handling is unaffected.
 - drop support for Python < 3.11, aiohttp < 3.9, pytest-asyncio < 0.23
+- fix: `repeat=math.inf` routes no longer always fail `assert_plan_strictly_followed`;
+  they count as used once called
+- fix: `body_pattern` no longer errors on non-UTF-8 request bodies
+- fix: `add_local_passthrough` matches `localhost`, `[::1]` and all of `127.x.x.x`,
+  and no longer matches hosts that merely start with `127.0.0.1`
 - fix: repeated request headers (e.g. two `X-Value` headers) are preserved (#88)
 - fix: passthrough works with all HTTP methods and keeps the upstream status
   reason and response headers (e.g. multiple `Set-Cookie`)
