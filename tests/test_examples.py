@@ -44,7 +44,7 @@ async def test_json(aresponses):
 
     async with aiohttp.ClientSession() as session:
         async with session.get("http://google.com/api/v1/") as response:
-            assert {"status": "OK"} == await response.json()
+            assert await response.json() == {"status": "OK"}
 
     aresponses.assert_plan_strictly_followed()
 

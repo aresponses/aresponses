@@ -6,78 +6,76 @@ on:
       - master
   workflow_dispatch:
 jobs:
-  lint:
-    runs-on: ubuntu-latest
-    steps:
-    - uses: actions/checkout@v2
-    - uses: actions/setup-python@v2
-      with:
-        python-version: 3.9
-    - name: Install dependencies
-      run: |
-        python -m pip install --disable-pip-version-check -r .github/workflows/ci-requirements.txt
-    - name: Lint with flake8
-      run: |
-        echo "::add-matcher::.github/flake8_matcher.json"
-        flake8 --statistics --show-source --append-config=tox.ini .
   autoformat:
     runs-on: ubuntu-latest
     steps:
-    - uses: actions/checkout@v2
-    - uses: actions/setup-python@v2
+    - uses: actions/checkout@v7
+    - uses: actions/setup-python@v7
       with:
-        python-version: 3.9
-    - name: Install dependencies
-      run: |
-        python -m pip install --disable-pip-version-check black
-    - name: Autoformatter
-      run: |
-        black --diff .
+        python-version-file: pyproject.toml
+    - uses: astral-sh/setup-uv@v10
+      with:
+        enable-cache: false
+    - run: echo "UV_PYTHON=$pythonLocation" >> $GITHUB_ENV
+    - run: uv pip install $(uv export --no-hashes --locked | grep '^ruff==')
+    - run: uv run --locked --no-sync -- ruff format . --check
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v7
+    - uses: actions/setup-python@v7
+      with:
+        python-version-file: pyproject.toml
+    - uses: astral-sh/setup-uv@v10
+      with:
+        enable-cache: false
+    - run: echo "UV_PYTHON=$pythonLocation" >> $GITHUB_ENV
+    - run: uv pip install $(uv export --no-hashes --locked | grep '^ruff==')
+    - run: uv run --locked --no-sync -- ruff check . --output-format=github
+  typecheck:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v7
+    - uses: actions/setup-python@v7
+      with:
+        python-version-file: pyproject.toml
+    - uses: astral-sh/setup-uv@v10
+      with:
+        enable-cache: false
+    - run: echo "UV_PYTHON=$pythonLocation" >> $GITHUB_ENV
+    - run: uv sync --locked
+    - name: Typecheck
+      run: uv run --locked -- ty check --output-format=github
   test:
-    runs-on: ${{ matrix.software-versions.os }}
+    runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        software-versions:
-          - {py: "3.7", aiohttp: "==3.1.*", os: "ubuntu-latest"}
-          - {py: "3.7", aiohttp: "==3.2.*", os: "ubuntu-latest"}
-          - {py: "3.7", aiohttp: "==3.3.*", os: "ubuntu-latest"}
-          - {py: "3.7", aiohttp: "==3.4.*", os: "ubuntu-latest"}
-          - {py: "3.7", aiohttp: "==3.5.*", os: "ubuntu-latest"}
-          - {py: "3.7", aiohttp: "==3.6.*", os: "ubuntu-latest"}
-          - {py: "3.7", aiohttp: "==3.7.*", os: "ubuntu-latest"}
-          - {py: "3.7", aiohttp: "==3.8.*", os: "ubuntu-latest"}
-          - {py: "3.8", aiohttp: "==3.6.*", os: "ubuntu-latest"}
-          - {py: "3.8", aiohttp: "==3.7.*", os: "ubuntu-latest"}
-          - {py: "3.8", aiohttp: "==3.8.*", os: "ubuntu-latest"}
-          - {py: "3.8", aiohttp: "==3.9.*", os: "ubuntu-latest"}
-          - { py: "3.9", aiohttp: "==3.6.*" , os: "ubuntu-latest"}
-          - { py: "3.9", aiohttp: "==3.7.*" , os: "ubuntu-latest"}
-          - { py: "3.9", aiohttp: "==3.8.*" , os: "ubuntu-latest"}
-          - { py: "3.9", aiohttp: "==3.9.*" , os: "ubuntu-latest"}
-          - { py: "3.10", aiohttp: "==3.7.*" , os: "ubuntu-latest"}
-          - { py: "3.10", aiohttp: "==3.8.*" , os: "ubuntu-latest"}
-          - { py: "3.10", aiohttp: "==3.9.*" , os: "ubuntu-latest"}
-          - { py: "3.11", aiohttp: "==3.7.*" , os: "ubuntu-latest"}
-          - { py: "3.11", aiohttp: "==3.8.*" , os: "ubuntu-latest"}
-          - { py: "3.11", aiohttp: "==3.9.*" , os: "ubuntu-latest"}
-          - { py: "3.12", aiohttp: "==3.7.*" , os: "ubuntu-latest"}
-          - { py: "3.12", aiohttp: "==3.9.*" , os: "ubuntu-latest"}
-          - { py: "3.12", aiohttp: ">=3.9" , os: "ubuntu-latest"}
+        python-version: ["3.11", "3.12", "3.13", "3.14", "3.15"]
     steps:
-    - uses: actions/checkout@v2
-    - name: Set up Python ${{ matrix.software-versions.py }}
-      uses: actions/setup-python@v2
+    - uses: actions/checkout@v7
+    - uses: actions/setup-python@v7
       with:
-        python-version: ${{ matrix.software-versions.py }}
-    - name: Install dependencies
-      env:
-        AIOHTTP_VERSION: ${{ matrix.software-versions.aiohttp }}
-        PIP_DISABLE_PIP_VERSION_CHECK: 1
-      run: |
-        python -m pip install -r .github/workflows/ci-requirements.in
-        python -m pip install aiohttp$AIOHTTP_VERSION
-        python -m pip install -e .
-    - name: Test with pytest
-      run: |
-        pytest
+        python-version: ${{ matrix.python-version }}
+    - uses: astral-sh/setup-uv@v10
+      with:
+        enable-cache: false
+    - run: echo "UV_PYTHON=$pythonLocation" >> $GITHUB_ENV
+    - run: uv sync --locked
+    - name: Test with python ${{ matrix.python-version }}
+      run: uv run --locked -- pytest
+  test-minimum-versions:
+    # the oldest dependency versions pyproject.toml claims to support
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v7
+    - uses: actions/setup-python@v7
+      with:
+        python-version: "3.11"
+    - uses: astral-sh/setup-uv@v10
+      with:
+        enable-cache: false
+    - run: echo "UV_PYTHON=$pythonLocation" >> $GITHUB_ENV
+    - run: uv sync --locked
+    - run: uv pip install 'aiohttp==3.9.*' 'pytest-asyncio==0.23.*' 'pytest-aiohttp==1.0.5'
+    - run: uv run --no-sync -- pytest

@@ -1,15 +1,6 @@
-import asyncio
-
 import aiohttp
 import pytest
-import pytest_asyncio
 from aiohttp import web
-
-
-@pytest_asyncio.fixture()
-async def loop():
-    """Replace aiohttp loop fixture."""
-    return asyncio.get_running_loop()
 
 
 def make_app():

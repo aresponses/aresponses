@@ -1,0 +1,74 @@
+[project]
+name = "aresponses"
+dynamic = ["version"]
+description = "Asyncio response mocking. Similar to the responses library used for 'requests'"
+readme = "README.md"
+authors = [{ name = "Bryce Drennan", email = "aresponses@brycedrennan.com" }]
+license = "MIT"
+license-files = ["LICENSE"]
+keywords = ["asyncio", "testing", "responses", "aiohttp", "mock"]
+classifiers = [
+    "Framework :: AsyncIO",
+    "Framework :: aiohttp",
+    "Framework :: Pytest",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
+    "Topic :: Software Development :: Testing :: Mocking",
+    "Typing :: Typed",
+]
+requires-python = ">=3.11"
+dependencies = [
+    "aiohttp>=3.9",
+    "pytest-asyncio>=0.23",
+]
+
+[project.urls]
+Homepage = "https://github.com/aresponses/aresponses"
+Changelog = "https://github.com/aresponses/aresponses#changelog"
+
+# makes the `aresponses` fixture available to pytest
+[project.entry-points.pytest11]
+aresponses = "aresponses.main"
+
+[dependency-groups]
+dev = [
+    "pytest",
+    "pytest-aiohttp",
+    "pytest-randomly",
+    "ruff",
+    "ty",
+]
+
+[build-system]
+requires = ["setuptools>=80", "setuptools-scm>=9"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["aresponses"]
+
+[tool.setuptools.package-data]
+aresponses = ["py.typed"]
+
+[tool.setuptools_scm]
+
+[tool.pytest]
+addopts = ["--tb=short", "--durations=5"]
+norecursedirs = ["build", "dist"]
+asyncio_mode = "strict"
+asyncio_default_fixture_loop_scope = "function"
+filterwarnings = ["error"]
+
+[tool.ruff.lint]
+extend-select = ["I", "UP", "B", "C4", "PT", "SIM", "RUF", "ASYNC"]
+extend-ignore = [
+    "E501",
+    "RUF012",
+    "SIM117",  # nested `async with session` blocks are idiomatic aiohttp
+]
+
+[tool.ty.terminal]
+output-format = "concise"
