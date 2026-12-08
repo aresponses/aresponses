@@ -83,9 +83,11 @@ if the routes weren't called in the order they were defined.
 - `aresponses.assert_all_requests_matched` - Raises `NoRouteFoundError`
 if any requests were made that didn't match to a route.
 
-A request that matches no route gets a `500` response whose body lists the
-remaining routes, and a warning is logged, so the cause is visible even if your
-code fails before the assertion is reached.
+A request that matches no route raises `aresponses.errors.UnmatchedRequestError`
+in the client, naming the request and listing the remaining routes. It
+subclasses aiohttp's `ServerDisconnectedError`, so code that handles dropped
+connections still does. A warning is logged too, in case your code swallows
+the error; the assertions above will still catch it.
 
 Instead of calling these individually, **it's recommended to call
 `aresponses.assert_plan_strictly_followed()` at the end of each test as
@@ -246,11 +248,11 @@ async def test_my_app(aiohttp_client, aresponses):
 
 ## Changelog
 
-#### 4.0.0
-- breaking: requests that match no route now get a `500` response explaining
-  what was requested and which routes remain (and log a warning) instead of a
-  dropped connection (#84)
-- breaking: require Python >= 3.11, aiohttp >= 3.9, pytest-asyncio >= 0.23
+#### 3.1.0
+- feature: requests that match no route raise `UnmatchedRequestError` naming the
+  request and the remaining routes, instead of a bare "Server disconnected" (#84).
+  It subclasses `ServerDisconnectedError`, so existing error handling is unaffected.
+- drop support for Python < 3.11, aiohttp < 3.9, pytest-asyncio < 0.23
 - fix: repeated request headers (e.g. two `X-Value` headers) are preserved (#88)
 - fix: passthrough works with all HTTP methods and keeps the upstream status
   reason and response headers (e.g. multiple `Set-Cookie`)

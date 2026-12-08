@@ -9,7 +9,7 @@ from typing import Any, NamedTuple, Self
 
 import pytest_asyncio
 from aiohttp import ClientSession, web
-from aiohttp.client_reqrep import ClientRequest
+from aiohttp.client_reqrep import ClientRequest, ClientResponse
 from aiohttp.connector import TCPConnector
 from aiohttp.test_utils import BaseTestServer
 from aiohttp.web_request import BaseRequest
@@ -21,6 +21,7 @@ from yarl import URL
 
 from aresponses.errors import (
     NoRouteFoundError,
+    UnmatchedRequestError,
     UnorderedRouteCallError,
     UnusedRouteError,
 )
@@ -30,6 +31,8 @@ logger = logging.getLogger(__name__)
 
 Handler = Callable[[BaseRequest], Any]
 ResponseSpec = str | bytes | dict | list | StreamResponse | Handler
+
+_NO_ROUTE_HEADER = "AResponsesNoRoute"
 
 # headers describing the passthrough connection itself, not the content
 _HOP_BY_HOP_HEADERS = {
@@ -153,14 +156,14 @@ class ResponsesMockServer(BaseTestServer):
         return response
 
     def _no_route_response(self, request: BaseRequest) -> web.Response:
-        message = f"aresponses: no route matched {_describe(request)}"
         routes = "\n".join(f"  {route}" for route, _ in self._responses) or "  (none)"
-        logger.warning("%s\nRemaining routes:\n%s", message, routes)
-        return self.Response(
-            status=500,
-            reason="aresponses: no route matched",
-            text=f"{message}\nRemaining routes:\n{routes}\n",
+        message = (
+            f"aresponses: no route matched {_describe(request)}\n"
+            f"Remaining routes:\n{routes}"
         )
+        logger.warning(message)
+        # the patched client turns this into an `UnmatchedRequestError`
+        return self.Response(status=500, text=message, headers={_NO_ROUTE_HEADER: "1"})
 
     def add(
         self,
@@ -329,12 +332,26 @@ class ResponsesMockServer(BaseTestServer):
 
         ClientRequest.__init__ = new_init  # ty: ignore[invalid-assignment]
 
+        # raise a descriptive error in the client when no route matched
+        self._old_start = ClientResponse.start
+
+        async def new_start(_self, connection):
+            response = await self._old_start(_self, connection)
+            if _NO_ROUTE_HEADER in _self.headers:
+                message = (await _self.read()).decode()
+                _self.close()
+                raise UnmatchedRequestError(message)
+            return response
+
+        ClientResponse.start = new_start  # ty: ignore[invalid-assignment]
+
         return self
 
     async def __aexit__(self, exc_type, exc_value, traceback) -> None:
         TCPConnector._resolve_host = self._old_resolver_mock
         ClientRequest.is_ssl = self._old_is_ssl
         ClientRequest.__init__ = self._old_init
+        ClientResponse.start = self._old_start
 
         await self.close()
 

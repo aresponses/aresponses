@@ -4,7 +4,7 @@ import sys
 
 import aiohttp
 import pytest
-from aiohttp import web
+from aiohttp import ServerDisconnectedError, web
 from aiohttp.test_utils import TestServer as AiohttpTestServer
 from multidict import CIMultiDict
 
@@ -13,6 +13,7 @@ import aresponses as aresponses_mod
 # example test in readme.md
 from aresponses.errors import (
     NoRouteFoundError,
+    UnmatchedRequestError,
     UnorderedRouteCallError,
     UnusedRouteError,
 )
@@ -361,16 +362,14 @@ async def test_failure_not_called(aresponses):
 async def test_failure_no_match(aresponses, caplog):
     aresponses.add("gogle.com", "/api", "get", "hi")
     async with aiohttp.ClientSession() as session:
-        async with session.get("http://google.com/api?q=1") as response:
-            text = await response.text()
-            with pytest.raises(
-                aiohttp.ClientResponseError, match="aresponses: no route matched"
-            ):
-                response.raise_for_status()
+        with pytest.raises(
+            UnmatchedRequestError, match=r"no route matched GET google\.com/api\?q=1"
+        ) as exc_info:
+            await session.get("http://google.com/api?q=1")
 
-    assert response.status == 500
-    assert "no route matched GET google.com/api?q=1" in text
-    assert "host_pattern=gogle.com" in text
+    # still the error unmatched requests have always caused
+    assert isinstance(exc_info.value, ServerDisconnectedError)
+    assert "host_pattern=gogle.com" in str(exc_info.value)
     assert "no route matched GET google.com/api?q=1" in caplog.text
     assert aresponses.history[0].route is None
 
@@ -378,6 +377,21 @@ async def test_failure_no_match(aresponses, caplog):
         aresponses.assert_all_requests_matched()
 
     with pytest.raises(UnusedRouteError, match=r"gogle\.com"):
+        aresponses.assert_plan_strictly_followed()
+
+
+@pytest.mark.asyncio
+async def test_unmatched_request_does_not_break_later_requests(aresponses):
+    aresponses.add("foo.com", "/", "get", "hi", repeat=2)
+    async with aiohttp.ClientSession() as session:
+        async with session.get("http://foo.com/") as response:
+            assert await response.text() == "hi"
+        with pytest.raises(UnmatchedRequestError, match="no route matched"):
+            await session.get("http://foo.com/nope")
+        async with session.get("http://foo.com/") as response:
+            assert await response.text() == "hi"
+
+    with pytest.raises(NoRouteFoundError, match="nope"):
         aresponses.assert_plan_strictly_followed()
 
 
