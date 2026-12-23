@@ -25,9 +25,6 @@ test:  ## Run the tests.
 
 check: autoformat lint typecheck test ## Run all checks.
 
-api-check:  ## Compare aresponses.aioresponses against the latest aioresponses API (downloads, never installs).
-	@uv run -- python scripts/check_aioresponses_api.py
-
 install-uv:  # Install uv if not already installed
 	@if ! uv --help >/dev/null 2>&1; then \
 		echo "Installing uv..."; \
