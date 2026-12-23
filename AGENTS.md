@@ -28,7 +28,8 @@ All logic is in `aresponses/main.py`.
 - Prefer `monkeypatch` over other mocks.
 - Mirror the source-tree layout in `tests/`.
 - Don't depend on third-party hosts; use a local `aiohttp.test_utils.TestServer`.
-  `test_passthrough` (example.com) is the one deliberate exception.
+  The deliberate exceptions are `test_passthrough` (example.com) and
+  `test_matches_aioresponses_api` (aioresponses source from GitHub at pinned commits, cached).
 
 #### Exceptions
 - Catch only specific exceptions—never blanket `except:` blocks.
