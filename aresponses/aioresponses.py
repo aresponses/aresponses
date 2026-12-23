@@ -1,0 +1,442 @@
+"""Drop-in replacement for `aioresponses`, answered by a real local aiohttp server.
+
+    from aresponses.aioresponses import aioresponses, CallbackResult
+
+Same API as aioresponses, but requests really go over the network to an
+aresponses server, so redirects, `raise_for_status`, `base_url`, cookies and
+streaming behave exactly as they do in production.
+
+How it works:
+- `ClientSession._request` is wrapped to record the call (the `requests` dict
+  and `assert_called_with` see the arguments the code passed, as in
+  aioresponses) and tag it with a call id header.
+- An aresponses server running on its own thread matches each request (every
+  redirect hop too) against the registered mocks and renders the response.
+  Callbacks run on the event loop that made the request.
+- Unmatched requests, `exception=` and `timeout=` are raised where the request
+  was made, through aresponses' client error mechanism.
+
+The server lives on its own thread so the mock works as a plain `with` block,
+sync fixture or decorator, as aioresponses does.
+"""
+
+import asyncio
+import contextlib
+import copy
+import inspect
+import itertools
+import json
+import threading
+from collections import namedtuple
+from collections.abc import Callable, Mapping, Sequence
+from functools import wraps
+from re import Pattern
+from typing import Any, NamedTuple, Self
+
+from aiohttp import ClientConnectionError, ClientSession, hdrs, web
+from aiohttp.web_request import BaseRequest
+from multidict import CIMultiDict, MultiDict
+from yarl import URL
+
+from aresponses.main import ResponsesMockServer
+
+__all__ = ["CallbackResult", "RequestCall", "aioresponses"]
+
+_CALL_HEADER = "AResponsesCallId"
+
+RequestCall = namedtuple("RequestCall", ["args", "kwargs"])
+
+
+def merge_params(url: URL | str, params: Any = None) -> URL:
+    url = URL(url)
+    if params:
+        query = MultiDict(url.query)
+        query.extend(url.with_query(params).query)
+        return url.with_query(query)
+    return url
+
+
+def normalize_url(url: URL | str) -> URL:
+    url = URL(url)
+    return url.with_query(sorted(url.query.items()))
+
+
+class CallbackResult:
+    def __init__(
+        self,
+        method: str = hdrs.METH_GET,
+        status: int = 200,
+        body: str | bytes = "",
+        content_type: str = "application/json",
+        payload: Any = None,
+        headers: Mapping[str, str] | None = None,
+        response_class: Any = None,
+        reason: str | None = None,
+    ):
+        if response_class is not None:
+            raise NotImplementedError(
+                "aresponses: response_class isn't supported, responses are real aiohttp responses"
+            )
+        self.method = method
+        self.status = status
+        self.body = body
+        self.content_type = content_type
+        self.payload = payload
+        self.headers = headers
+        self.reason = reason
+
+    def render(self) -> web.Response:
+        body = json.dumps(self.payload) if self.payload is not None else self.body
+        headers = CIMultiDict({hdrs.CONTENT_TYPE: self.content_type})
+        headers.update(self.headers or {})
+        return web.Response(
+            status=self.status,
+            reason=self.reason,
+            body=body.encode() if isinstance(body, str) else body,
+            headers=headers,
+        )
+
+
+class _Mock:
+    def __init__(
+        self,
+        url: URL | str | Pattern[str],
+        method: str,
+        *,
+        exception: BaseException | type[BaseException] | None,
+        timeout: bool,
+        repeat: bool | int,
+        callback: Callable[..., Any] | None,
+        **result: Any,
+    ):
+        self.url = url if isinstance(url, Pattern) else normalize_url(url)
+        self.method = method.upper()
+        self.exception = (
+            TimeoutError("Connection timeout test") if timeout else exception
+        )
+        self.repeat = repeat
+        self.callback = callback
+        self.result = CallbackResult(method=method, **result)
+
+    def matches(self, method: str, url: URL) -> bool:
+        if self.method != method.upper():
+            return False
+        if isinstance(self.url, Pattern):
+            return bool(self.url.match(str(url)))
+        return self.url == url
+
+    def use(self) -> bool:
+        """Count a use. Returns True when the mock is used up."""
+        if isinstance(self.repeat, bool):
+            return not self.repeat
+        self.repeat -= 1
+        return self.repeat <= 0
+
+
+class _Call(NamedTuple):
+    loop: asyncio.AbstractEventLoop
+    kwargs: dict[str, Any]
+
+
+class aioresponses:
+    """Mock aiohttp requests made by ClientSession."""
+
+    def __init__(
+        self,
+        *,
+        param: str | None = None,
+        passthrough: Sequence[str] = (),
+        passthrough_unmatched: bool = False,
+    ):
+        self._param = param
+        self._passthrough_prefixes = list(passthrough)
+        self.passthrough_unmatched = passthrough_unmatched
+        self.requests: dict[tuple[str, URL], list[RequestCall]] = {}
+        self._mocks: list[_Mock] = []
+        self._lock = threading.Lock()
+        self._calls: dict[str, _Call] = {}
+        self._call_ids = itertools.count()
+
+    # lifecycle
+
+    def __enter__(self) -> Self:
+        self.start()
+        return self
+
+    def __exit__(self, *exc_info: object) -> None:
+        self.stop()
+
+    def __call__(self, f: Callable[..., Any]) -> Callable[..., Any]:
+        def pack(ctx, args, kwargs):
+            if self._param:
+                return args, {**kwargs, self._param: ctx}
+            return (*args, ctx), kwargs
+
+        if inspect.iscoroutinefunction(f):
+
+            @wraps(f)
+            async def async_wrapped(*args, **kwargs):
+                with self as ctx:
+                    args, kwargs = pack(ctx, args, kwargs)
+                    return await f(*args, **kwargs)
+
+            return async_wrapped
+
+        @wraps(f)
+        def wrapped(*args, **kwargs):
+            with self as ctx:
+                args, kwargs = pack(ctx, args, kwargs)
+                return f(*args, **kwargs)
+
+        return wrapped
+
+    def start(self) -> None:
+        self._loop = asyncio.new_event_loop()
+        self._thread = threading.Thread(
+            target=self._loop.run_forever, name="aresponses", daemon=True
+        )
+        self._thread.start()
+        self._server = self._run(self._start_server())
+        self._original_request = ClientSession._request
+        ClientSession._request = self._make_request_wrapper()
+
+    def stop(self) -> None:
+        ClientSession._request = self._original_request
+        self._run(self._server.__aexit__(None, None, None))
+        self._loop.call_soon_threadsafe(self._loop.stop)
+        self._thread.join()
+        self._loop.close()
+        self.clear()
+
+    def clear(self) -> None:
+        with self._lock:
+            self._mocks.clear()
+
+    def _run(self, coro):
+        return asyncio.run_coroutine_threadsafe(coro, self._loop).result()
+
+    async def _start_server(self) -> ResponsesMockServer:
+        server = ResponsesMockServer()
+        await server.__aenter__()
+        server.add(response=self._serve, repeat=server.INFINITY)
+        return server
+
+    # registering mocks
+
+    def add(
+        self,
+        url: URL | str | Pattern[str],
+        method: str = hdrs.METH_GET,
+        status: int = 200,
+        body: str | bytes = "",
+        exception: BaseException | type[BaseException] | None = None,
+        content_type: str = "application/json",
+        payload: Any = None,
+        headers: Mapping[str, str] | None = None,
+        response_class: Any = None,
+        repeat: bool | int = False,
+        timeout: bool = False,
+        reason: str | None = None,
+        callback: Callable[..., Any] | None = None,
+    ) -> None:
+        mock = _Mock(
+            url,
+            method,
+            exception=exception,
+            timeout=timeout,
+            repeat=repeat,
+            callback=callback,
+            status=status,
+            body=body,
+            content_type=content_type,
+            payload=payload,
+            headers=headers,
+            response_class=response_class,
+            reason=reason,
+        )
+        with self._lock:
+            self._mocks.append(mock)
+
+    def head(self, url: URL | str | Pattern[str], **kwargs: Any) -> None:
+        self.add(url, method=hdrs.METH_HEAD, **kwargs)
+
+    def get(self, url: URL | str | Pattern[str], **kwargs: Any) -> None:
+        self.add(url, method=hdrs.METH_GET, **kwargs)
+
+    def post(self, url: URL | str | Pattern[str], **kwargs: Any) -> None:
+        self.add(url, method=hdrs.METH_POST, **kwargs)
+
+    def put(self, url: URL | str | Pattern[str], **kwargs: Any) -> None:
+        self.add(url, method=hdrs.METH_PUT, **kwargs)
+
+    def patch(self, url: URL | str | Pattern[str], **kwargs: Any) -> None:
+        self.add(url, method=hdrs.METH_PATCH, **kwargs)
+
+    def delete(self, url: URL | str | Pattern[str], **kwargs: Any) -> None:
+        self.add(url, method=hdrs.METH_DELETE, **kwargs)
+
+    def options(self, url: URL | str | Pattern[str], **kwargs: Any) -> None:
+        self.add(url, method=hdrs.METH_OPTIONS, **kwargs)
+
+    # client side: record the call, tag it, send it for real
+
+    def _make_request_wrapper(self):
+        original = self._original_request
+
+        async def _request(session, method, str_or_url, *args, **kwargs):
+            url = normalize_url(
+                merge_params(session._build_url(str_or_url), kwargs.get("params"))
+            )
+            if any(
+                str(url).startswith(prefix) for prefix in self._passthrough_prefixes
+            ):
+                return await original(session, method, str_or_url, *args, **kwargs)
+
+            if session.headers:
+                kwargs["headers"] = session._prepare_headers(kwargs.get("headers"))
+            self.requests.setdefault((method, url), []).append(
+                _request_call(method, *args, **kwargs)
+            )
+
+            call_id = str(next(self._call_ids))
+            loop = asyncio.get_running_loop()
+            self._calls[call_id] = _Call(loop, {"allow_redirects": True, **kwargs})
+            headers = CIMultiDict(kwargs.get("headers") or {})
+            headers[_CALL_HEADER] = call_id
+            kwargs["headers"] = headers  # recorded copies above don't see this
+            try:
+                return await original(session, method, str_or_url, *args, **kwargs)
+            finally:
+                del self._calls[call_id]
+
+        return _request
+
+    # server side (runs on the aresponses thread)
+
+    async def _serve(self, request: BaseRequest) -> web.StreamResponse:
+        call = self._calls.get(request.headers.get(_CALL_HEADER, ""))
+        if call is None:  # a `passthrough` prefix
+            return await self._passthrough(request)
+
+        scheme = "https" if request.headers["AResponsesIsSSL"] else "http"
+        url = normalize_url(
+            URL(f"{scheme}://{request.host}{request.raw_path}", encoded=True)
+        )
+        mock = self._take(request.method, url)
+        if mock is None:
+            if self.passthrough_unmatched:
+                return await self._passthrough(request)
+            error = ClientConnectionError(f"Connection refused: {request.method} {url}")
+            return self._server._client_error_response(error)
+
+        result = mock.result
+        if mock.callback is not None:
+            result = (
+                await _call_on(call.loop, mock.callback, url, **call.kwargs) or result
+            )
+        if mock.exception is not None:
+            return self._server._client_error_response(mock.exception)
+        return result.render()
+
+    def _take(self, method: str, url: URL) -> _Mock | None:
+        with self._lock:
+            for i, mock in enumerate(self._mocks):
+                if mock.matches(method, url):
+                    if mock.use():
+                        del self._mocks[i]
+                    return mock
+        return None
+
+    async def _passthrough(self, request: BaseRequest) -> web.Response:
+        headers = request.headers.copy()
+        headers.popall(_CALL_HEADER, None)
+        return await self._server.passthrough(request.clone(headers=headers))
+
+    # assertions
+
+    def _format_call_signature(self, *args: Any, **kwargs: Any) -> str:
+        parts = [repr(arg) for arg in args] + [f"{k}={v!r}" for k, v in kwargs.items()]
+        return f"{type(self).__name__}({', '.join(parts)})"
+
+    def _call_count(self) -> int:
+        return sum(len(calls) for calls in self.requests.values())
+
+    def assert_not_called(self) -> None:
+        if self.requests:
+            msg = f"Expected '{type(self).__name__}' to not have been called. Called {self._call_count()} times."
+            raise AssertionError(msg)
+
+    def assert_called(self) -> None:
+        if not self.requests:
+            raise AssertionError(
+                f"Expected '{type(self).__name__}' to have been called."
+            )
+
+    def assert_called_once(self) -> None:
+        if (count := self._call_count()) != 1:
+            msg = f"Expected '{type(self).__name__}' to have been called once. Called {count} times."
+            raise AssertionError(msg)
+
+    def assert_called_with(
+        self,
+        url: URL | str,
+        method: str = hdrs.METH_GET,
+        args_to_match: Sequence[str] | None = None,
+        *args: Any,
+        **kwargs: Any,
+    ) -> None:
+        """Assert that the last call was made with the specified arguments."""
+        key = (method.upper(), normalize_url(merge_params(url, kwargs.get("params"))))
+        if not self.requests.get(key):
+            sig = self._format_call_signature(key[1], *args, method=key[0], **kwargs)
+            raise AssertionError(f"{sig} call not found")
+
+        actual = self.requests[key][-1]
+        expected = _request_call(key[0], *args, **kwargs)
+        if args_to_match is None:
+            failed = actual != expected
+        else:
+            failed = any(
+                arg not in actual.kwargs or actual.kwargs[arg] != expected.kwargs[arg]
+                for arg in args_to_match
+            )
+        if failed:
+            raise AssertionError(
+                f"{self._format_call_signature(actual)} != {self._format_call_signature(expected)}"
+            )
+
+    def assert_any_call(
+        self, url: URL | str, method: str = hdrs.METH_GET, *args: Any, **kwargs: Any
+    ) -> None:
+        """Assert the mock has ever been called with the url and method."""
+        key = (method.upper(), normalize_url(merge_params(url, kwargs.get("params"))))
+        if key not in self.requests:
+            sig = self._format_call_signature(key[1], *args, method=key[0], **kwargs)
+            raise AssertionError(f"{sig} call not found")
+
+    def assert_called_once_with(self, *args: Any, **kwargs: Any) -> None:
+        self.assert_called_once()
+        self.assert_called_with(*args, **kwargs)
+
+
+def _request_call(
+    method: str, *args: Any, allow_redirects: bool = True, **kwargs: Any
+) -> RequestCall:
+    kwargs.setdefault("allow_redirects", allow_redirects)
+    if method == hdrs.METH_POST:
+        kwargs.setdefault("data", None)
+    with contextlib.suppress(TypeError, ValueError):  # some values can't be copied
+        kwargs = copy.deepcopy(kwargs)
+    return RequestCall(args, kwargs)
+
+
+async def _call_on(
+    loop: asyncio.AbstractEventLoop, fn: Callable[..., Any], *args, **kwargs
+):
+    """Run a user callback on the event loop that made the request."""
+
+    async def call():
+        result = fn(*args, **kwargs)
+        return await result if inspect.isawaitable(result) else result
+
+    return await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(call(), loop))
