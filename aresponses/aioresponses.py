@@ -163,7 +163,7 @@ class aioresponses:
         self.start()
         return self
 
-    def __exit__(self, *exc_info: object) -> None:
+    def __exit__(self, exc_type: object, exc_val: object, exc_tb: object) -> None:
         self.stop()
 
     def __call__(self, f: Callable[..., Any]) -> Callable[..., Any]:
@@ -220,6 +220,12 @@ class aioresponses:
         await server.__aenter__()
         server.add(response=self._serve, repeat=server.INFINITY)
         return server
+
+    @staticmethod
+    def is_exception(resp_or_exc: Any) -> bool:
+        if inspect.isclass(resp_or_exc):
+            return issubclass(resp_or_exc, BaseException)
+        return isinstance(resp_or_exc, BaseException)
 
     # registering mocks
 
