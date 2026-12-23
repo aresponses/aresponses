@@ -46,6 +46,10 @@ _HOP_BY_HOP_HEADERS = {
 }
 
 
+# longest part of a request body shown in an error
+_MAX_BODY_SHOWN = 200
+
+
 class RawResponse(StreamResponse):
     """
     Allow complete control over the response
@@ -85,7 +89,7 @@ class Route:
         self.repeat = repeat
         self.calls = 0
 
-    async def matches(self, request: BaseRequest) -> bool:
+    def _matches_except_body(self, request: BaseRequest) -> bool:
         path_to_match = request.path_qs if self.match_querystring else request.path
 
         if not _text_matches_pattern(self.host_pattern, request.host):
@@ -94,12 +98,14 @@ class Route:
         if not _text_matches_pattern(self.path_pattern, path_to_match):
             return False
 
-        if not _text_matches_pattern(self.method_pattern, request.method.lower()):
+        return _text_matches_pattern(self.method_pattern, request.method.lower())
+
+    async def matches(self, request: BaseRequest) -> bool:
+        if not self._matches_except_body(request):
             return False
 
         return self.body_pattern == ANY or _text_matches_pattern(
-            self.body_pattern,
-            (await request.read()).decode(request.charset or "utf-8", "replace"),
+            self.body_pattern, _decode(request, await request.read())
         )
 
     def __str__(self):
@@ -129,6 +135,10 @@ def _describe(request: BaseRequest) -> str:
     return f"{request.method} {request.host}{request.path_qs}"
 
 
+def _decode(request: BaseRequest, body: bytes) -> str:
+    return body.decode(request.charset or "utf-8", "replace")
+
+
 class ResponsesMockServer(BaseTestServer):
     ANY = ANY
     Response = web.Response
@@ -155,7 +165,7 @@ class ResponsesMockServer(BaseTestServer):
         try:
             route, spec = await self._find_route(request)
             if route is None:
-                error = self._unmatched_error(request)
+                error = await self._unmatched_error(request)
             else:
                 response = await self._prepare_response(request, spec)
         except Exception as e:  # noqa: BLE001 - re-raised in the client
@@ -171,12 +181,17 @@ class ResponsesMockServer(BaseTestServer):
         assert response is not None
         return response
 
-    def _unmatched_error(self, request: BaseRequest) -> UnmatchedRequestError:
+    async def _unmatched_error(self, request: BaseRequest) -> UnmatchedRequestError:
         routes = "\n".join(f"  {route}" for route, _ in self._responses) or "  (none)"
         message = (
             f"aresponses: no route matched {_describe(request)}\n"
             f"Remaining routes:\n{routes}"
         )
+        if any(route._matches_except_body(request) for route, _ in self._responses):
+            body = await request.read()
+            message += f"\nReceived body: {_decode(request, body[:_MAX_BODY_SHOWN])!r}"
+            if len(body) > _MAX_BODY_SHOWN:
+                message += f"... ({len(body):,} bytes total)"
         logger.warning(message)
         return UnmatchedRequestError(message)
 

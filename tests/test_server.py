@@ -381,6 +381,25 @@ async def test_failure_no_match(aresponses, caplog):
 
 
 @pytest.mark.asyncio
+async def test_unmatched_body_is_shown_truncated(aresponses):
+    aresponses.add("foo.com", "/", "post", "hi", body_pattern="expected")
+    async with aiohttp.ClientSession() as session:
+        with pytest.raises(UnmatchedRequestError, match=r"Received body: 'actual'$"):
+            await session.post("http://foo.com/", data="actual")
+
+        with pytest.raises(
+            UnmatchedRequestError,
+            match=r"Received body: 'x{200}'\.\.\. \(5,000 bytes total\)$",
+        ):
+            await session.post("http://foo.com/", data="x" * 5000)
+
+        # the body isn't why this one didn't match
+        with pytest.raises(UnmatchedRequestError, match="no route") as exc_info:
+            await session.post("http://foo.com/nope", data="actual")
+        assert "Received body" not in str(exc_info.value)
+
+
+@pytest.mark.asyncio
 async def test_unmatched_request_does_not_break_later_requests(aresponses):
     aresponses.add("foo.com", "/", "get", "hi", repeat=2)
     async with aiohttp.ClientSession() as session:
