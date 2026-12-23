@@ -109,7 +109,10 @@ class _Mock:
         callback: Callable[..., Any] | None,
         **result: Any,
     ):
-        self.url = url if isinstance(url, Pattern) else normalize_url(url)
+        # fragments never reach the server, so they can't take part in matching
+        self.url = (
+            url if isinstance(url, Pattern) else normalize_url(url).with_fragment(None)
+        )
         self.method = method.upper()
         self.exception = (
             TimeoutError("Connection timeout test") if timeout else exception
@@ -135,6 +138,7 @@ class _Mock:
 
 class _Call(NamedTuple):
     loop: asyncio.AbstractEventLoop
+    url: URL
     kwargs: dict[str, Any]
 
 
@@ -306,7 +310,7 @@ class aioresponses:
 
             call_id = str(next(self._call_ids))
             loop = asyncio.get_running_loop()
-            self._calls[call_id] = _Call(loop, {"allow_redirects": True, **kwargs})
+            self._calls[call_id] = _Call(loop, url, {"allow_redirects": True, **kwargs})
             headers = CIMultiDict(kwargs.get("headers") or {})
             headers[_CALL_HEADER] = call_id
             kwargs["headers"] = headers  # recorded copies above don't see this
@@ -328,7 +332,9 @@ class aioresponses:
         url = normalize_url(
             URL(f"{scheme}://{request.host}{request.raw_path}", encoded=True)
         )
-        mock = self._take(request.method, url)
+        if url == call.url.with_fragment(None):  # not a redirect
+            url = call.url  # callbacks see the fragment, which never reaches us
+        mock = self._take(request.method, url.with_fragment(None))
         if mock is None:
             if self.passthrough_unmatched:
                 return await self._passthrough(request)
