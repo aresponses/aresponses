@@ -27,13 +27,14 @@ import inspect
 import itertools
 import json
 import threading
+import uuid
 from collections import namedtuple
 from collections.abc import Callable, Mapping, Sequence
 from functools import wraps
 from re import Pattern
 from typing import Any, NamedTuple, Self
 
-from aiohttp import ClientConnectionError, ClientSession, hdrs, web
+from aiohttp import ClientConnectionError, ClientResponse, ClientSession, hdrs, web
 from aiohttp.web_request import BaseRequest
 from multidict import CIMultiDict, MultiDict
 from yarl import URL
@@ -110,7 +111,7 @@ class _Mock:
         **result: Any,
     ):
         # fragments never reach the server, so they can't take part in matching
-        self.url = (
+        self.url_or_pattern = (
             url if isinstance(url, Pattern) else normalize_url(url).with_fragment(None)
         )
         self.method = method.upper()
@@ -124,9 +125,9 @@ class _Mock:
     def matches(self, method: str, url: URL) -> bool:
         if self.method != method.upper():
             return False
-        if isinstance(self.url, Pattern):
-            return bool(self.url.match(str(url)))
-        return self.url == url
+        if isinstance(self.url_or_pattern, Pattern):
+            return bool(self.url_or_pattern.match(str(url)))
+        return self.url_or_pattern == url
 
     def use(self) -> bool:
         """Count a use. Returns True when the mock is used up."""
@@ -156,7 +157,9 @@ class aioresponses:
         self._passthrough_prefixes = list(passthrough)
         self.passthrough_unmatched = passthrough_unmatched
         self.requests: dict[tuple[str, URL], list[RequestCall]] = {}
-        self._mocks: list[_Mock] = []
+        # aioresponses' names, which some test suites reach into
+        self._matches: dict[str, _Mock] = {}
+        self._responses: list[ClientResponse] = []
         self._lock = threading.Lock()
         self._calls: dict[str, _Call] = {}
         self._call_ids = itertools.count()
@@ -195,6 +198,8 @@ class aioresponses:
         return wrapped
 
     def start(self) -> None:
+        self._responses = []
+        self._matches = {}
         self._loop = asyncio.new_event_loop()
         self._thread = threading.Thread(
             target=self._loop.run_forever, name="aresponses", daemon=True
@@ -209,12 +214,16 @@ class aioresponses:
         self._run(self._server.__aexit__(None, None, None))
         self._loop.call_soon_threadsafe(self._loop.stop)
         self._thread.join()
+        for response in self._responses:
+            response.close()
+        self.clear()
         self._loop.close()
         self.clear()
 
     def clear(self) -> None:
+        self._responses.clear()
         with self._lock:
-            self._mocks.clear()
+            self._matches.clear()
 
     def _run(self, coro):
         return asyncio.run_coroutine_threadsafe(coro, self._loop).result()
@@ -265,7 +274,7 @@ class aioresponses:
             reason=reason,
         )
         with self._lock:
-            self._mocks.append(mock)
+            self._matches[str(uuid.uuid4())] = mock
 
     def head(self, url: URL | str | Pattern[str], **kwargs: Any) -> None:
         self.add(url, method=hdrs.METH_HEAD, **kwargs)
@@ -315,9 +324,11 @@ class aioresponses:
             headers[_CALL_HEADER] = call_id
             kwargs["headers"] = headers  # recorded copies above don't see this
             try:
-                return await original(session, method, str_or_url, *args, **kwargs)
+                response = await original(session, method, str_or_url, *args, **kwargs)
             finally:
                 del self._calls[call_id]
+            self._responses.append(response)
+            return response
 
         return _request
 
@@ -328,6 +339,7 @@ class aioresponses:
         if call is None:  # a `passthrough` prefix
             return await self._passthrough(request)
 
+        body = await request.read()  # like a real server, take the upload first
         scheme = "https" if request.headers["AResponsesIsSSL"] else "http"
         url = normalize_url(
             URL(f"{scheme}://{request.host}{request.raw_path}", encoded=True)
@@ -343,19 +355,22 @@ class aioresponses:
 
         result = mock.result
         if mock.callback is not None:
-            result = (
-                await _call_on(call.loop, mock.callback, url, **call.kwargs) or result
-            )
+            kwargs = call.kwargs
+            if hasattr(
+                kwargs.get("data"), "__aiter__"
+            ):  # streamed: hand over the bytes
+                kwargs = {**kwargs, "data": body}
+            result = await _call_on(call.loop, mock.callback, url, **kwargs) or result
         if mock.exception is not None:
             return self._server._client_error_response(mock.exception)
         return result.render()
 
     def _take(self, method: str, url: URL) -> _Mock | None:
         with self._lock:
-            for i, mock in enumerate(self._mocks):
+            for key, mock in self._matches.items():
                 if mock.matches(method, url):
                     if mock.use():
-                        del self._mocks[i]
+                        del self._matches[key]
                     return mock
         return None
 
