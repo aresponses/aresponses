@@ -230,6 +230,10 @@ ones, which differs from aioresponses' fake responses in a few places:
   route the request.
 - Request bodies are really sent, so a body aiohttp can't send raises, and an
   error inside a streamed upload arrives wrapped in `ClientConnectionError`.
+  Callbacks get a streamed upload's bytes as `data`. A request that promises
+  more bytes than it sends waits for them, as a real server would.
+- Closing the session inside a callback aborts the request in flight with
+  `Connector is closed`, as it would for a real request.
 
 Not supported: `CallbackResult(response_class=...)`.
 
