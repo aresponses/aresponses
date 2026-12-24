@@ -137,14 +137,41 @@ async def test_async_generator_body():
         yield b"a"
         raise RuntimeError("upload broke")
 
+    received = []
+
+    async def callback(url, **kwargs):
+        received.append(kwargs["data"])
+
     with aioresponses() as m:
+        m.post("http://api.test/", callback=callback)
         m.post("http://api.test/", repeat=True)
         async with aiohttp.ClientSession() as s:
+            # a 4xx before the upload is read must not stall the client
             assert (await s.post("http://api.test/", data=chunks())).status == 200
+            assert received == [b"ab"]
+            m.post("http://api.test/early", status=429)
+            r = await s.post("http://api.test/early", data=chunks())
+            assert r.status == 429
             # as with any real server: the upload error is the cause
             with pytest.raises(aiohttp.ClientConnectionError) as e:
                 await s.post("http://api.test/", data=failing())
             assert isinstance(e.value.__cause__, RuntimeError)
+
+
+@pytest.mark.asyncio
+async def test_private_names_test_suites_use():
+    """Suites replace mocks through `_matches` and count `_responses`."""
+    with aioresponses() as m:
+        m.get("http://api.test/", body="old")
+        for key, mock in list(m._matches.items()):
+            if str(mock.url_or_pattern) == "http://api.test/" and mock.method == "GET":
+                del m._matches[key]
+        m.get("http://api.test/", body="new")
+        async with aiohttp.ClientSession() as s:
+            assert await (await s.get("http://api.test/")).text() == "new"
+        assert len(m._responses) == 1
+        m.clear()
+        assert (m._matches, m._responses) == ({}, [])
 
 
 @pytest.mark.asyncio
