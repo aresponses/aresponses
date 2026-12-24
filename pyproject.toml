@@ -36,7 +36,6 @@ aresponses = "aresponses.main"
 
 [dependency-groups]
 dev = [
-    "ddt>=1.7.2",
     "pytest",
     "pytest-aiohttp",
     "pytest-randomly",
