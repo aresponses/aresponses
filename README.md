@@ -225,11 +225,13 @@ ones, which differs from aioresponses' fake responses in a few places:
 - A POST that gets a 307 redirect stays a POST, as HTTP requires.
 - If a redirect target isn't mocked, the error names the target.
 - Responses carry the server's `Content-Length`, `Date` and `Server` headers.
-- `response.request_info.headers` includes aiohttp's default request headers.
-- Request bodies are really sent, so a body aiohttp can't send raises.
+- `response.request_info.headers` includes aiohttp's default request headers,
+  plus the `AResponsesIsSSL` and `AResponsesCallId` headers aresponses uses to
+  route the request.
+- Request bodies are really sent, so a body aiohttp can't send raises, and an
+  error inside a streamed upload arrives wrapped in `ClientConnectionError`.
 
-Not supported: `CallbackResult(response_class=...)` and async generator
-request bodies.
+Not supported: `CallbackResult(response_class=...)`.
 
 ## Contributing
 

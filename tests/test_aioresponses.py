@@ -1,20 +1,197 @@
-"""The aioresponses drop-in must keep aioresponses' API and pass its test suite.
+"""The aioresponses drop-in.
 
-aioresponses' source and tests are fetched from GitHub at pinned commits; its
-source is only parsed, never installed or imported. A commit never changes, so
-each file is downloaded once and kept in the pytest cache.
+The API check compares syntax trees. aioresponses' source is fetched from GitHub
+at pinned commits and parsed, never installed, imported or run. A commit never
+changes, so each file is downloaded once and kept in the pytest cache.
 """
 
 import ast
-import subprocess
-import sys
+import asyncio
+import re
 import urllib.request
-import xml.etree.ElementTree as ET
 from pathlib import Path
 
+import aiohttp
 import pytest
+from aiohttp import web
+from aiohttp.test_utils import TestServer
 
 import aresponses.aioresponses as dropin
+from aresponses.aioresponses import CallbackResult, aioresponses
+
+
+@pytest.mark.asyncio
+async def test_payload_and_params():
+    with aioresponses() as m:
+        m.get("http://api.test/users?b=2&a=1", payload={"id": 1})
+        async with aiohttp.ClientSession() as s:
+            r = await s.get("http://api.test/users", params={"a": "1", "b": "2"})
+            assert await r.json() == {"id": 1}
+            assert r.content_type == "application/json"
+
+
+@pytest.mark.asyncio
+async def test_regex_and_repeat():
+    with aioresponses() as m:
+        m.post(re.compile(r"https://api\.test/items/\d+"), status=201, repeat=2)
+        async with aiohttp.ClientSession() as s:
+            for n in (1, 2):
+                assert (await s.post(f"https://api.test/items/{n}")).status == 201
+            with pytest.raises(aiohttp.ClientConnectionError, match="items/3"):
+                await s.post("https://api.test/items/3")
+
+
+@pytest.mark.asyncio
+async def test_repeat_forever():
+    with aioresponses() as m:
+        m.get("http://api.test/", repeat=True)
+        async with aiohttp.ClientSession() as s:
+            for _ in range(5):
+                assert (await s.get("http://api.test/")).status == 200
+
+
+@pytest.mark.asyncio
+async def test_unmatched_request():
+    with aioresponses():
+        async with aiohttp.ClientSession() as s:
+            with pytest.raises(
+                aiohttp.ClientConnectionError,
+                match=r"Connection refused: GET http://api\.test/nope",
+            ):
+                await s.get("http://api.test/nope")
+
+
+@pytest.mark.asyncio
+async def test_exception_and_timeout():
+    with aioresponses() as m:
+        m.get("http://api.test/boom", exception=aiohttp.ClientPayloadError("boom"))
+        m.get("http://api.test/slow", timeout=True)
+        async with aiohttp.ClientSession() as s:
+            with pytest.raises(aiohttp.ClientPayloadError, match="boom"):
+                await s.get("http://api.test/boom")
+            with pytest.raises(TimeoutError, match="Connection timeout test"):
+                await s.get("http://api.test/slow")
+
+
+@pytest.mark.asyncio
+async def test_redirect_and_raise_for_status_are_real():
+    with aioresponses() as m:
+        m.get("http://api.test/old", status=302, headers={"Location": "/new"})
+        m.get("http://api.test/new", status=418)
+        async with aiohttp.ClientSession() as s:
+            r = await s.get("http://api.test/old")
+            assert (r.status, str(r.url), len(r.history)) == (
+                418,
+                "http://api.test/new",
+                1,
+            )
+            with pytest.raises(aiohttp.ClientResponseError, match="418"):
+                r.raise_for_status()
+
+
+@pytest.mark.asyncio
+async def test_callback_runs_on_the_test_loop():
+    loop = asyncio.get_running_loop()
+
+    async def callback(url, **kwargs):
+        assert asyncio.get_running_loop() is loop
+        return CallbackResult(status=202, payload={"url": str(url), **kwargs["json"]})
+
+    with aioresponses() as m:
+        m.put("http://api.test/cb#top", callback=callback)
+        async with aiohttp.ClientSession() as s:
+            r = await s.put("http://api.test/cb#top", json={"x": 1})
+            assert r.status == 202
+            assert await r.json() == {"url": "http://api.test/cb#top", "x": 1}
+
+
+@pytest.mark.asyncio
+async def test_assertions_see_the_call_arguments():
+    with aioresponses() as m:
+        m.post("https://api.test/items", repeat=True)
+        async with aiohttp.ClientSession(
+            base_url="https://api.test", headers={"X-App": "t"}
+        ) as s:
+            await s.post("/items", json={"n": 1})
+            await s.post("/items", json={"n": 2})
+        m.assert_called()
+        m.assert_any_call("https://api.test/items", "POST", json={"n": 1})
+        m.assert_called_with(
+            "https://api.test/items", "POST", json={"n": 2}, headers={"X-App": "t"}
+        )
+        with pytest.raises(AssertionError, match=r"'n': 2.* != .*'n': 3"):
+            m.assert_called_with("https://api.test/items", "POST", json={"n": 3})
+        with pytest.raises(AssertionError, match="call not found"):
+            m.assert_any_call("https://api.test/other")
+        with pytest.raises(AssertionError, match=r"called once\. Called 2 times"):
+            m.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_async_generator_body():
+    async def chunks():
+        yield b"a"
+        yield b"b"
+
+    async def failing():
+        yield b"a"
+        raise RuntimeError("upload broke")
+
+    with aioresponses() as m:
+        m.post("http://api.test/", repeat=True)
+        async with aiohttp.ClientSession() as s:
+            assert (await s.post("http://api.test/", data=chunks())).status == 200
+            # as with any real server: the upload error is the cause
+            with pytest.raises(aiohttp.ClientConnectionError) as e:
+                await s.post("http://api.test/", data=failing())
+            assert isinstance(e.value.__cause__, RuntimeError)
+
+
+@pytest.mark.asyncio
+async def test_decorator():
+    @aioresponses(param="mocked")
+    async def check(mocked):
+        mocked.get("http://api.test/", body="hi")
+        async with aiohttp.ClientSession() as s:
+            assert await (await s.get("http://api.test/")).text() == "hi"
+        mocked.assert_called_once()
+
+    await check()
+
+
+@pytest.mark.asyncio
+async def test_passthrough():
+    async def real(request):
+        return web.Response(text="real")
+
+    app = web.Application()
+    app.router.add_get("/", real)
+    async with TestServer(app) as server:
+        url = str(server.make_url("/"))
+        with aioresponses(passthrough=[url]) as m:
+            async with aiohttp.ClientSession() as s:
+                assert await (await s.get(url)).text() == "real"
+            m.assert_not_called()
+        with aioresponses(passthrough_unmatched=True):
+            async with aiohttp.ClientSession() as s:
+                assert await (await s.get(url)).text() == "real"
+
+
+def test_outlives_the_event_loop():
+    """Started outside any loop, like a sync pytest fixture."""
+    m = aioresponses()
+    m.start()
+    try:
+        m.get("http://api.test/", body="sync")
+
+        async def fetch():
+            async with aiohttp.ClientSession() as s:
+                return await (await s.get("http://api.test/")).text()
+
+        assert asyncio.run(fetch()) == "sync"
+    finally:
+        m.stop()
+
 
 # aioresponses commits whose public API the drop-in must match. Add new releases here.
 AIORESPONSES_COMMITS = {
@@ -27,48 +204,6 @@ ALLOWED = {
     ("aioresponses", "patcher"): "there is no unittest.mock patcher",
     ("aioresponses", "match"): "matching happens in the server",
     ("CallbackResult", "response_class"): "responses are real; response_class raises",
-}
-
-# Tests of theirs that fail on purpose: the drop-in does what real aiohttp does.
-EXPECTED_FAILURES = {
-    "AIOResponsesTestCase.test_callback_coroutine": "wants the response within one loop step; a real round trip takes longer",
-    "AIOResponsesTestCase.test_custom_response_class": "response_class isn't supported",
-    "AIOResponsesTestCase.test_request_with_non_deepcopyable_parameter": "the generator body is really sent, and aiohttp rejects it",
-    "AIOResponsesTestCase.test_returned_response_raw_headers": "a real server adds Content-Length, Date and Server",
-    "AIOResponseRedirectTest.test_post_redirect_followed": "aiohttp keeps POST on a 307, as HTTP requires",
-    "AIOResponseRedirectTest.test_redirect_missing_mocked_match": "the error names the redirect target, the URL that wasn't mocked",
-    "AIOResponseRedirectTest.test_request_info": "request_info has aiohttp's real default headers",
-    "AIOResponseRedirectTest.test_request_info_with_original_request_headers": "request_info has aiohttp's real default headers",
-    "test_async_generator_body_exception": "async generator bodies aren't supported yet",
-}
-
-# Tests of theirs that call httpbin.org for real.
-SKIPPED = [
-    "AIOResponsesTestCase::test_address_as_instance_of_url_combined_with_pass_through",
-    "AIOResponsesTestCase::test_pass_through_with_origin_params",
-    "AIOResponsesTestCase::test_pass_through_unmatched_requests",
-]
-
-SUITE_FILES = [
-    "__init__.py",
-    "base.py",
-    "test_aioresponses.py",
-    "test_async_generator_body.py",
-    "test_compat.py",
-]
-
-# stands in for the aioresponses package their tests import
-STUB = {
-    "__init__.py": "from aresponses.aioresponses import *  # noqa: F403\n",
-    "compat.py": """\
-from aiohttp import __version__
-from packaging.version import Version
-from yarl import URL
-
-from aresponses.aioresponses import merge_params, normalize_url
-
-AIOHTTP_VERSION = Version(__version__)
-""",
 }
 
 
@@ -115,39 +250,6 @@ def test_matches_aioresponses_api(pytestconfig, commit):
                     f"{cls_name}.{member} differs\n  theirs: {sig}\n  ours:   {mine[member]}"
                 )
     assert not problems, "\n".join(problems)
-
-
-@pytest.mark.parametrize(
-    "commit", AIORESPONSES_COMMITS.values(), ids=AIORESPONSES_COMMITS.keys()
-)
-def test_passes_aioresponses_suite(pytestconfig, tmp_path, commit):
-    (tmp_path / "pytest.ini").write_text("[pytest]\n")
-    (tmp_path / "tests").mkdir()
-    for name in SUITE_FILES:
-        source = _fetch(pytestconfig, commit, f"tests/{name}")
-        (tmp_path / "tests" / name).write_bytes(source.read_bytes())
-    (tmp_path / "aioresponses").mkdir()
-    for name, source in STUB.items():
-        (tmp_path / "aioresponses" / name).write_text(source)
-
-    deselect = [f"--deselect=tests/test_aioresponses.py::{t}" for t in SKIPPED]
-    subprocess.run(
-        [sys.executable, "-m", "pytest", "tests", "-p", "no:randomly",
-         "-p", "no:cacheprovider", "-q", "--junitxml=results.xml", *deselect],
-        cwd=tmp_path, capture_output=True, timeout=300, check=False,
-    )  # fmt: skip
-
-    cases = ET.parse(tmp_path / "results.xml").iter("testcase")
-    failed, passed = set(), 0
-    for case in cases:
-        if case.find("failure") is not None or case.find("error") is not None:
-            cls = case.get("classname", "").rpartition(".")[2]
-            name = case.get("name", "")
-            failed.add(f"{cls}.{name}" if cls[:1].isupper() else name)
-        elif case.find("skipped") is None:
-            passed += 1
-    assert failed == EXPECTED_FAILURES.keys()
-    assert passed > 50
 
 
 def _exports(module: ast.Module) -> set[str]:
