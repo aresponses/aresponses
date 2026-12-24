@@ -209,6 +209,28 @@ pytest-aiohttp fixtures like `aiohttp_client` work alongside the `aresponses`
 fixture. aresponses intercepts requests to your local test server too, so let
 them through with `aresponses.add_local_passthrough()`.
 
+#### aioresponses drop-in
+
+Tests written for [aioresponses](https://github.com/pnuckowski/aioresponses)
+run unchanged after swapping one import:
+
+```python
+# from aioresponses import aioresponses, CallbackResult
+from aresponses.aioresponses import aioresponses, CallbackResult
+```
+
+Requests go to a real local server, so responses behave like real aiohttp
+ones, which differs from aioresponses' fake responses in a few places:
+
+- A POST that gets a 307 redirect stays a POST, as HTTP requires.
+- If a redirect target isn't mocked, the error names the target.
+- Responses carry the server's `Content-Length`, `Date` and `Server` headers.
+- `response.request_info.headers` includes aiohttp's default request headers.
+- Request bodies are really sent, so a body aiohttp can't send raises.
+
+Not supported: `CallbackResult(response_class=...)` and async generator
+request bodies.
+
 ## Contributing
 
 ### Dev environment setup
