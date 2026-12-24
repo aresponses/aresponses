@@ -1,12 +1,15 @@
-"""The aioresponses drop-in must keep aioresponses' public API.
+"""The aioresponses drop-in must keep aioresponses' API and pass its test suite.
 
-Compares syntax trees. aioresponses' source is fetched from GitHub at pinned
-commits and parsed, never installed or imported. A commit never changes, so
+aioresponses' source and tests are fetched from GitHub at pinned commits; its
+source is only parsed, never installed or imported. A commit never changes, so
 each file is downloaded once and kept in the pytest cache.
 """
 
 import ast
+import subprocess
+import sys
 import urllib.request
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 import pytest
@@ -26,19 +29,71 @@ ALLOWED = {
     ("CallbackResult", "response_class"): "responses are real; response_class raises",
 }
 
+# Tests of theirs that fail on purpose: the drop-in does what real aiohttp does.
+EXPECTED_FAILURES = {
+    "AIOResponsesTestCase.test_callback_coroutine": "wants the response within one loop step; a real round trip takes longer",
+    "AIOResponsesTestCase.test_custom_response_class": "response_class isn't supported",
+    "AIOResponsesTestCase.test_request_with_non_deepcopyable_parameter": "the generator body is really sent, and aiohttp rejects it",
+    "AIOResponsesTestCase.test_returned_response_raw_headers": "a real server adds Content-Length, Date and Server",
+    "AIOResponseRedirectTest.test_post_redirect_followed": "aiohttp keeps POST on a 307, as HTTP requires",
+    "AIOResponseRedirectTest.test_redirect_missing_mocked_match": "the error names the redirect target, the URL that wasn't mocked",
+    "AIOResponseRedirectTest.test_request_info": "request_info has aiohttp's real default headers",
+    "AIOResponseRedirectTest.test_request_info_with_original_request_headers": "request_info has aiohttp's real default headers",
+    "test_async_generator_body_exception": "async generator bodies aren't supported yet",
+}
+
+# Tests of theirs that call httpbin.org for real.
+SKIPPED = [
+    "AIOResponsesTestCase::test_address_as_instance_of_url_combined_with_pass_through",
+    "AIOResponsesTestCase::test_pass_through_with_origin_params",
+    "AIOResponsesTestCase::test_pass_through_unmatched_requests",
+]
+
+SUITE_FILES = [
+    "__init__.py",
+    "base.py",
+    "test_aioresponses.py",
+    "test_async_generator_body.py",
+    "test_compat.py",
+]
+
+# stands in for the aioresponses package their tests import
+STUB = {
+    "__init__.py": "from aresponses.aioresponses import *  # noqa: F403\n",
+    "compat.py": """\
+from aiohttp import __version__
+from packaging.version import Version
+from yarl import URL
+
+from aresponses.aioresponses import merge_params, normalize_url
+
+AIOHTTP_VERSION = Version(__version__)
+""",
+}
+
+
+def _fetch(pytestconfig: pytest.Config, commit: str, path: str) -> Path:
+    assert pytestconfig.cache is not None
+    cached = pytestconfig.cache.mkdir("aioresponses-source") / (
+        f"{commit}-{path.replace('/', '-')}"
+    )
+    if not cached.exists():
+        url = (
+            f"https://raw.githubusercontent.com/pnuckowski/aioresponses/{commit}/{path}"
+        )
+        with urllib.request.urlopen(url, timeout=30) as r:
+            cached.write_bytes(r.read())
+    return cached
+
 
 @pytest.mark.parametrize(
     "commit", AIORESPONSES_COMMITS.values(), ids=AIORESPONSES_COMMITS.keys()
 )
 def test_matches_aioresponses_api(pytestconfig, commit):
     def fetch(name: str) -> ast.Module:
-        assert pytestconfig.cache is not None
-        path = pytestconfig.cache.mkdir("aioresponses-source") / f"{commit}-{name}"
-        if not path.exists():
-            url = f"https://raw.githubusercontent.com/pnuckowski/aioresponses/{commit}/aioresponses/{name}"
-            with urllib.request.urlopen(url, timeout=30) as r:
-                path.write_bytes(r.read())
-        return ast.parse(path.read_text())
+        return ast.parse(
+            _fetch(pytestconfig, commit, f"aioresponses/{name}").read_text()
+        )
 
     theirs_module, theirs_core = fetch("__init__.py"), fetch("core.py")
     ours_module = ast.parse(Path(dropin.__file__).read_text())
@@ -60,6 +115,39 @@ def test_matches_aioresponses_api(pytestconfig, commit):
                     f"{cls_name}.{member} differs\n  theirs: {sig}\n  ours:   {mine[member]}"
                 )
     assert not problems, "\n".join(problems)
+
+
+@pytest.mark.parametrize(
+    "commit", AIORESPONSES_COMMITS.values(), ids=AIORESPONSES_COMMITS.keys()
+)
+def test_passes_aioresponses_suite(pytestconfig, tmp_path, commit):
+    (tmp_path / "pytest.ini").write_text("[pytest]\n")
+    (tmp_path / "tests").mkdir()
+    for name in SUITE_FILES:
+        source = _fetch(pytestconfig, commit, f"tests/{name}")
+        (tmp_path / "tests" / name).write_bytes(source.read_bytes())
+    (tmp_path / "aioresponses").mkdir()
+    for name, source in STUB.items():
+        (tmp_path / "aioresponses" / name).write_text(source)
+
+    deselect = [f"--deselect=tests/test_aioresponses.py::{t}" for t in SKIPPED]
+    subprocess.run(
+        [sys.executable, "-m", "pytest", "tests", "-p", "no:randomly",
+         "-p", "no:cacheprovider", "-q", "--junitxml=results.xml", *deselect],
+        cwd=tmp_path, capture_output=True, timeout=300, check=False,
+    )  # fmt: skip
+
+    cases = ET.parse(tmp_path / "results.xml").iter("testcase")
+    failed, passed = set(), 0
+    for case in cases:
+        if case.find("failure") is not None or case.find("error") is not None:
+            cls = case.get("classname", "").rpartition(".")[2]
+            name = case.get("name", "")
+            failed.add(f"{cls}.{name}" if cls[:1].isupper() else name)
+        elif case.find("skipped") is None:
+            passed += 1
+    assert failed == EXPECTED_FAILURES.keys()
+    assert passed > 50
 
 
 def _exports(module: ast.Module) -> set[str]:
