@@ -8,11 +8,13 @@ changes, so each file is downloaded once and kept in the pytest cache.
 import ast
 import asyncio
 import re
+import socket
 import urllib.request
 from pathlib import Path
 
 import aiohttp
 import pytest
+import pytest_socket
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 
@@ -28,6 +30,23 @@ async def test_payload_and_params():
             r = await s.get("http://api.test/users", params={"a": "1", "b": "2"})
             assert await r.json() == {"id": 1}
             assert r.content_type == "application/json"
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("home_assistant_socket_guard")
+async def test_works_while_sockets_are_blocked():
+    with aioresponses() as m:
+        m.get("http://api.test/", body="hi")
+        async with aiohttp.ClientSession() as s:
+            assert await (await s.get("http://api.test/")).text() == "hi"
+
+    # still blocked for everything else; any blocked attempt above warns, and
+    # warnings are errors here
+    with (
+        pytest.warns(UserWarning, match="tried to use socket"),
+        pytest.raises(pytest_socket.SocketBlockedError, match="tried to use socket"),
+    ):
+        socket.socket(socket.AF_INET)
 
 
 @pytest.mark.asyncio

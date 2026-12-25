@@ -1,9 +1,11 @@
 import asyncio
 import re
+import socket
 import sys
 
 import aiohttp
 import pytest
+import pytest_socket
 from aiohttp import ServerDisconnectedError, web
 from aiohttp.test_utils import TestServer as AiohttpTestServer
 from multidict import CIMultiDict
@@ -188,6 +190,25 @@ async def test_context_manager():
         assert text == "hi"
 
     arsps.assert_plan_strictly_followed()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("home_assistant_socket_guard")
+async def test_works_while_sockets_are_blocked():
+    async with aresponses_mod.ResponsesMockServer() as arsps:
+        arsps.add("foo.com", "/", "post", "hi", repeat=2)
+        async with aiohttp.ClientSession() as session:
+            for _ in range(2):
+                async with session.post("http://foo.com", data="x") as response:
+                    assert await response.text() == "hi"
+
+    # still blocked for everything else; any blocked attempt above warns, and
+    # warnings are errors here
+    with (
+        pytest.warns(UserWarning, match="tried to use socket"),
+        pytest.raises(pytest_socket.SocketBlockedError, match="tried to use socket"),
+    ):
+        socket.socket(socket.AF_INET)
 
 
 @pytest.mark.asyncio

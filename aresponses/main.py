@@ -4,6 +4,7 @@ import itertools
 import logging
 import math
 import re
+import socket
 from collections.abc import AsyncIterator, Callable
 from copy import copy
 from typing import Any, NamedTuple, Self
@@ -300,8 +301,8 @@ class ResponsesMockServer(BaseTestServer):
         """Make non-mocked network request"""
 
         class DirectTcpConnector(TCPConnector):
-            def _resolve_host(slf, *args, **kwargs):  # type: ignore[override]
-                return self._old_resolver_mock(slf, *args, **kwargs)
+            async def _create_connection(slf, *args, **kwargs):  # type: ignore[override]
+                return await self._old_create_connection(slf, *args, **kwargs)
 
         class DirectClientRequest(ClientRequest):
             __init__ = self._old_init
@@ -337,23 +338,27 @@ class ResponsesMockServer(BaseTestServer):
             )
 
     async def __aenter__(self) -> Self:
-        await self.start_server(loop=self._loop)
+        # no listening socket: each connection is a socket pair, one end served
+        # here, so socket blockers (e.g. Home Assistant's pytest-socket) don't apply
+        self._loop = loop = asyncio.get_running_loop()
+        self.runner = runner = await self._make_runner(handler_cancellation=True)
+        await runner.setup()
+        server = runner.server
+        assert server is not None
 
-        self._old_resolver_mock = TCPConnector._resolve_host
+        self._old_create_connection = TCPConnector._create_connection
 
-        async def _resolver_mock(_self, host, port, traces=None):
-            return [
-                {
-                    "hostname": host,
-                    "host": "127.0.0.1",
-                    "port": self.port,
-                    "family": _self._family,
-                    "proto": 0,
-                    "flags": 0,
-                }
-            ]
+        async def _connect_to_mock(connector, *_):  # (req, traces, timeout)
+            ours, theirs = socket.socketpair()
+            accept = loop.connect_accepted_socket(server, theirs)
+            # the client may run on another loop (the aioresponses drop-in does)
+            await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(accept, loop))
+            _, proto = await connector._loop.create_connection(
+                connector._factory, sock=ours
+            )
+            return proto
 
-        TCPConnector._resolve_host = _resolver_mock  # ty: ignore[invalid-assignment]
+        TCPConnector._create_connection = _connect_to_mock  # ty: ignore[invalid-assignment]
 
         self._old_is_ssl = ClientRequest.is_ssl
 
@@ -389,7 +394,7 @@ class ResponsesMockServer(BaseTestServer):
         return self
 
     async def __aexit__(self, exc_type, exc_value, traceback) -> None:
-        TCPConnector._resolve_host = self._old_resolver_mock
+        TCPConnector._create_connection = self._old_create_connection
         ClientRequest.is_ssl = self._old_is_ssl
         ClientRequest.__init__ = self._old_init
         ClientResponse.start = self._old_start

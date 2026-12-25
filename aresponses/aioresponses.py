@@ -2,7 +2,7 @@
 
     from aresponses.aioresponses import aioresponses, CallbackResult
 
-Same API as aioresponses, but requests really go over the network to an
+Same API as aioresponses, but requests really go over a socket to an
 aresponses server, so redirects, `raise_for_status`, `base_url`, cookies and
 streaming behave exactly as they do in production.
 
