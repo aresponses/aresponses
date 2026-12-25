@@ -2,7 +2,7 @@
 
     from aresponses.aioresponses import aioresponses, CallbackResult
 
-Same API as aioresponses, but requests really go over the network to an
+Same API as aioresponses, but requests really go over a socket to an
 aresponses server, so redirects, `raise_for_status`, `base_url`, cookies and
 streaming behave exactly as they do in production.
 
@@ -340,9 +340,8 @@ class aioresponses:
             return await self._passthrough(request)
 
         body = await request.read()  # like a real server, take the upload first
-        scheme = "https" if request.headers["AResponsesIsSSL"] else "http"
         url = normalize_url(
-            URL(f"{scheme}://{request.host}{request.raw_path}", encoded=True)
+            URL(f"{request.scheme}://{request.host}{request.raw_path}", encoded=True)
         )
         if url == call.url.with_fragment(None):  # not a redirect
             url = call.url  # callbacks see the fragment, which never reaches us

@@ -1,7 +1,6 @@
 import asyncio
 import contextlib
 import inspect
-import ipaddress
 import itertools
 import json
 import logging
@@ -120,8 +119,7 @@ def _hop_by_hop_names(headers: Any) -> frozenset[str]:
 
 @dataclass
 class _AiohttpOriginals:
-    resolve_host: Any
-    convert_hosts: Any
+    create_connection: Any
     is_ssl: Any
     init: Any
     start: Any
@@ -141,8 +139,7 @@ def _install_patches() -> _AiohttpOriginals:
     if _ORIGINALS is not None:
         return _ORIGINALS
 
-    orig_resolve_host = TCPConnector._resolve_host
-    orig_convert_hosts = getattr(TCPConnector, "_convert_hosts_to_addr_infos", None)
+    orig_create_connection = TCPConnector._create_connection
     orig_is_ssl = ClientRequest.is_ssl
     orig_init = ClientRequest.__init__
     orig_start = ClientResponse.start
@@ -159,41 +156,10 @@ def _install_patches() -> _AiohttpOriginals:
     class _DirectClientResponse(ClientResponse):
         start = orig_start
 
-    async def _resolver_mock(_self, host, port, traces=None):
-        active = _ACTIVE_SERVERS[-1]
-        return [
-            {
-                "hostname": host,
-                "host": active._server_host,
-                "port": active.port,
-                "family": active._server_family,
-                "proto": 0,
-                "flags": 0,
-            }
-        ]
+    async def _connect_to_mock(connector, *_):  # (req, traces, timeout)
+        return await _ACTIVE_SERVERS[-1]._connect(connector)
 
-    TCPConnector._resolve_host = _resolver_mock  # ty: ignore[invalid-assignment]
-
-    if orig_convert_hosts is not None:
-
-        def _convert_hosts_mock(_self, hosts):
-            if len(hosts) == 1:
-                host = hosts[0]["host"]
-                port = hosts[0]["port"]
-                for server in reversed(_ACTIVE_SERVERS):
-                    if host == server._server_host and port == server.port:
-                        return [
-                            (
-                                server._server_family,
-                                socket.SOCK_STREAM,
-                                socket.IPPROTO_TCP,
-                                "",
-                                server._server_addr,
-                            )
-                        ]
-            return orig_convert_hosts(_self, hosts)
-
-        TCPConnector._convert_hosts_to_addr_infos = _convert_hosts_mock  # ty: ignore[invalid-assignment]
+    TCPConnector._create_connection = _connect_to_mock  # ty: ignore[invalid-assignment]
 
     def _is_ssl_mock(_self):
         return False
@@ -271,8 +237,7 @@ def _install_patches() -> _AiohttpOriginals:
         aiohttp.client.build_client_middlewares = _build_middlewares_mock  # ty: ignore[invalid-assignment]
 
     _ORIGINALS = _AiohttpOriginals(
-        resolve_host=orig_resolve_host,
-        convert_hosts=orig_convert_hosts,
+        create_connection=orig_create_connection,
         is_ssl=orig_is_ssl,
         init=orig_init,
         start=orig_start,
@@ -292,9 +257,7 @@ def _uninstall_patches() -> None:
     originals = _ORIGINALS
     _ORIGINALS = None
 
-    TCPConnector._resolve_host = originals.resolve_host
-    if originals.convert_hosts is not None:
-        TCPConnector._convert_hosts_to_addr_infos = originals.convert_hosts
+    TCPConnector._create_connection = originals.create_connection
     ClientRequest.is_ssl = originals.is_ssl
     ClientRequest.__init__ = originals.init
     ClientResponse.start = originals.start
@@ -305,12 +268,12 @@ def _uninstall_patches() -> None:
 
 
 class _DirectTCPConnector(TCPConnector):
-    def __init__(self, resolve_host: Any, **kwargs: Any) -> None:
+    def __init__(self, create_connection: Any, **kwargs: Any) -> None:
         super().__init__(**kwargs)
-        self._direct_resolve_host = resolve_host
+        self._direct_create_connection = create_connection
 
-    def _resolve_host(self, *args: Any, **kwargs: Any) -> Any:  # type: ignore[override]
-        return self._direct_resolve_host(self, *args, **kwargs)
+    def _create_connection(self, *args: Any, **kwargs: Any) -> Any:  # type: ignore[override]
+        return self._direct_create_connection(self, *args, **kwargs)
 
     def _close(self, *args: Any, **kwargs: Any) -> Any:  # type: ignore[override]
         if not args and not kwargs:
@@ -322,14 +285,6 @@ class _DirectTCPConnector(TCPConnector):
                     ):
                         proto.transport.abort()
         return super()._close(*args, **kwargs)
-
-
-def _host_family(host: str) -> socket.AddressFamily:
-    try:
-        addr = ipaddress.ip_address(host.strip("[]"))
-    except ValueError:
-        return socket.AF_UNSPEC
-    return socket.AF_INET6 if addr.version == 6 else socket.AF_INET
 
 
 def _is_stream_response_spec(value: Any) -> bool:
@@ -554,27 +509,23 @@ class ResponsesMockServer(BaseTestServer):
         self._passthrough_session: ClientSession | None = None
         self._originals: _AiohttpOriginals | None = None
         self._entered = False
-        self._server_host = ""
-        self._server_family = socket.AF_UNSPEC
-        self._server_addr: tuple[Any, ...] = ()
         super().__init__(host=host.strip("[]"), **kwargs)
 
-    async def start_server(
-        self, loop: asyncio.AbstractEventLoop | None = None, **kwargs: Any
-    ) -> None:
-        try:
-            await super().start_server(loop=loop, **kwargs)
-        except ValueError:
-            if (
-                _host_family(self.host) != socket.AF_INET6
-                or not self.port
-                or not self.scheme
-                or self.runner is None
-                or not self.runner.addresses
-            ):
-                raise
-            # aiohttp 3.9 didn't bracket IPv6 hosts when building self._root
-            self._root = URL(f"{self.scheme}://[{self.host.strip('[]')}]:{self.port}")
+    async def _connect(self, connector: TCPConnector) -> Any:
+        """Open a socket pair: one end served here, the other is the client's."""
+        loop, runner = self._loop, self.runner
+        assert loop is not None
+        assert runner is not None
+        server = runner.server
+        assert server is not None
+        ours, theirs = socket.socketpair()
+        accept = loop.connect_accepted_socket(server, theirs)
+        # the client may run on another loop (the aioresponses drop-in does)
+        await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(accept, loop))
+        _, proto = await connector._loop.create_connection(
+            connector._factory, sock=ours
+        )
+        return proto
 
     def clear(self) -> None:
         """Reset all routes, history, and recorded errors."""
@@ -887,7 +838,7 @@ class ResponsesMockServer(BaseTestServer):
         if self._passthrough_session is None:
             assert self._originals is not None
             self._passthrough_session = ClientSession(
-                connector=_DirectTCPConnector(self._originals.resolve_host),
+                connector=_DirectTCPConnector(self._originals.create_connection),
                 request_class=self._originals.direct_request_cls,
                 response_class=self._originals.direct_response_cls,
                 auto_decompress=False,
@@ -939,24 +890,15 @@ class ResponsesMockServer(BaseTestServer):
         if self._entered:
             raise RuntimeError("ResponsesMockServer cannot be entered more than once")
         self._entered = True
+        # no listening socket: each connection is a socket pair, one end served
+        # here, so socket blockers (e.g. Home Assistant's pytest-socket) don't apply
+        self._loop = asyncio.get_running_loop()
         try:
-            await self.start_server(loop=self._loop)
+            self.runner = await self._make_runner(handler_cancellation=True)
+            await self.runner.setup()
         except BaseException:
             await self.close()
             raise
-
-        bound_addr = (
-            self.runner.addresses[0]
-            if self.runner is not None and self.runner.addresses
-            else None
-        )
-        self._server_host = str(bound_addr[0]) if bound_addr else self.host.strip("[]")
-        self._server_family = _host_family(self._server_host)
-        self._server_addr = (
-            (self._server_host, self.port, 0, 0)
-            if self._server_family == socket.AF_INET6
-            else (self._server_host, self.port)
-        )
 
         _ACTIVE_SERVERS.append(self)
         self._originals = _install_patches()

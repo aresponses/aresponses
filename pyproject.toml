@@ -39,6 +39,7 @@ dev = [
     "pytest",
     "pytest-aiohttp",
     "pytest-randomly",
+    "pytest-socket>=0.8.1",
     "ruff",
     "ty",
 ]
