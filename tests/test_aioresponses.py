@@ -12,6 +12,7 @@ import socket
 import threading
 import urllib.request
 from pathlib import Path
+from types import SimpleNamespace
 
 import aiohttp
 import pytest
@@ -142,6 +143,27 @@ async def test_session_outlives_the_mock():
             with aioresponses() as m:
                 m.post("http://api.test/", body="ok")
                 assert await (await s.post("http://api.test/")).text() == "ok"
+
+
+@pytest.mark.asyncio
+async def test_callback_may_return_aioresponses_own_result():
+    # what `aioresponses.CallbackResult` holds
+    foreign = SimpleNamespace(
+        method="GET",
+        status=201,
+        body="",
+        content_type="application/json",
+        payload={"a": 1},
+        headers=None,
+        response_class=None,
+        reason=None,
+    )
+
+    with aioresponses() as m:
+        m.get("http://api.test/", callback=lambda url, **kw: foreign)
+        async with aiohttp.ClientSession() as s:
+            r = await s.get("http://api.test/")
+            assert (r.status, await r.json()) == (201, {"a": 1})
 
 
 @pytest.mark.asyncio
