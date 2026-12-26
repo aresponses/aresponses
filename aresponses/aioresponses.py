@@ -163,6 +163,7 @@ class aioresponses:
         self._lock = threading.Lock()
         self._calls: dict[str, _Call] = {}
         self._call_ids = itertools.count()
+        self._thread: threading.Thread | None = None
 
     # lifecycle
 
@@ -205,20 +206,30 @@ class aioresponses:
             target=self._loop.run_forever, name="aresponses", daemon=True
         )
         self._thread.start()
-        self._server = self._run(self._start_server())
+        try:
+            self._server = self._run(self._start_server())
+        except BaseException:
+            self._stop_thread()
+            raise
         self._original_request = ClientSession._request
         ClientSession._request = self._make_request_wrapper()
 
     def stop(self) -> None:
+        if self._thread is None:  # not started, or already stopped
+            return
         ClientSession._request = self._original_request
         self._run(self._server.__aexit__(None, None, None))
-        self._loop.call_soon_threadsafe(self._loop.stop)
-        self._thread.join()
+        self._stop_thread()
         for response in self._responses:
             response.close()
         self.clear()
+
+    def _stop_thread(self) -> None:
+        assert self._thread is not None
+        self._loop.call_soon_threadsafe(self._loop.stop)
+        self._thread.join()
         self._loop.close()
-        self.clear()
+        self._thread = None
 
     def clear(self) -> None:
         self._responses.clear()

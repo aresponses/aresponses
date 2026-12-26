@@ -9,6 +9,7 @@ import ast
 import asyncio
 import re
 import socket
+import threading
 import urllib.request
 from pathlib import Path
 
@@ -47,6 +48,26 @@ async def test_works_while_sockets_are_blocked():
         pytest.raises(pytest_socket.SocketBlockedError, match="tried to use socket"),
     ):
         socket.socket(socket.AF_INET)
+
+
+def test_failed_start_leaves_no_thread(monkeypatch):
+    async def broken(self):
+        raise OSError("no sockets for you")
+
+    monkeypatch.setattr(dropin.ResponsesMockServer, "__aenter__", broken)
+    m = aioresponses()
+    with pytest.raises(OSError, match="no sockets for you"):
+        m.start()
+    assert not [t for t in threading.enumerate() if t.name == "aresponses"]
+    m.stop()  # nothing to stop: no error
+
+
+def test_stop_twice():
+    m = aioresponses()
+    m.start()
+    m.stop()
+    m.stop()
+    assert aiohttp.ClientSession._request is m._original_request
 
 
 @pytest.mark.asyncio
