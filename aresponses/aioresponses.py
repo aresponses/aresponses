@@ -28,7 +28,6 @@ import io
 import itertools
 import json
 import threading
-import uuid
 from collections import namedtuple
 from collections.abc import Callable, Mapping, Sequence
 from functools import wraps
@@ -180,6 +179,8 @@ class aioresponses:
         self._lock = threading.Lock()
         self._calls: dict[str, _Call] = {}
         self._call_ids = itertools.count()
+        # not uuid4: tests that patch uuid.uuid4 would see mocks use up their ids
+        self._mock_ids = itertools.count()
         self._thread: threading.Thread | None = None
 
     # lifecycle
@@ -302,7 +303,7 @@ class aioresponses:
             reason=reason,
         )
         with self._lock:
-            self._matches[str(uuid.uuid4())] = mock
+            self._matches[str(next(self._mock_ids))] = mock
 
     def head(self, url: URL | str | Pattern[str], **kwargs: Any) -> None:
         self.add(url, method=hdrs.METH_HEAD, **kwargs)
