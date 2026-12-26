@@ -219,19 +219,36 @@ run unchanged after swapping one import:
 from aresponses.aioresponses import aioresponses, CallbackResult
 ```
 
-Requests go to a real local server, so responses behave like real aiohttp
-ones, which differs from aioresponses' fake responses in a few places:
+Delete any `import aioresponses.core` workaround (common for aiohttp 3.14)
+when you switch.
+
+Requests go to a real aiohttp server in the test process, so responses behave
+like real aiohttp ones, which differs from aioresponses' fake responses in a
+few places:
 
 - A POST that gets a 307 redirect stays a POST, as HTTP requires.
 - If a redirect target isn't mocked, the error names the target.
-- Responses carry the server's `Content-Length`, `Date` and `Server` headers.
+- Responses carry the server's `Content-Length`, `Date` and `Server` headers,
+  and `Connection: close`. Mocked `Content-Length` and `Transfer-Encoding`
+  headers are dropped; aiohttp sets the real ones.
+- Cookies set by mocked responses land in the session's cookie jar.
 - `response.request_info.headers` includes aiohttp's default request headers,
   plus the `AResponsesIsSSL` and `AResponsesCallId` headers aresponses uses to
   route the request.
 - Request bodies are really sent, so a body aiohttp can't send raises, and an
   error inside a streamed upload arrives wrapped in `ClientConnectionError`.
-  Callbacks get a streamed upload's bytes as `data`. A request that promises
-  more bytes than it sends waits for them, as a real server would.
+  Callbacks get a streamed upload's bytes, or a file upload as a `BytesIO`,
+  as `data`. A request that promises more bytes than it sends waits for them,
+  as a real server would.
+- aiohttp's own rules apply: a session can't be used from another event loop,
+  its timeouts run on the loop's clock (so tests that fake that clock can trip
+  them), and URLs it rejects (no host, or a scheme other than http/https)
+  fail before any mock is consulted.
+- Mocks match the `Host` header, so a request that overrides it matches
+  against the override.
+- HTTP methods aiohttp's server doesn't know, such as `LIST`, get a 400.
+- Query strings match as in aioresponses 0.7.9, not 0.7.8, which decoded
+  them twice.
 - Closing the session inside a callback aborts the request in flight with
   `Connector is closed`, as it would for a real request.
 
