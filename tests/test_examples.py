@@ -59,3 +59,21 @@ async def test_handler(aresponses):
     async with aiohttp.ClientSession() as session:
         async with session.get("http://google.com/api/v1/") as response:
             assert response.status == 500
+
+
+@pytest.mark.asyncio
+async def test_context_manager_example():
+    import aresponses
+
+    async with aresponses.ResponsesMockServer() as arsps:
+        arsps.add("foo.com", "/", "get", "hi there!!")
+        arsps.add(arsps.ANY, "/", "get", arsps.Response(text="hey!"))
+
+        async with aiohttp.ClientSession() as session:
+            async with session.get("http://foo.com") as response:
+                text = await response.text()
+                assert text == "hi there!!"
+
+            async with session.get("https://google.com") as response:
+                text = await response.text()
+                assert text == "hey!"
