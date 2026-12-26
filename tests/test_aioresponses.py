@@ -169,6 +169,19 @@ async def test_callback_may_return_aioresponses_own_result():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "header", [{"Content-Length": "100"}, {"Transfer-Encoding": "chunked"}]
+)
+async def test_framing_headers_follow_the_body(header):
+    with aioresponses() as m:
+        m.get("http://api.test/", body="hello", headers=header)
+        async with aiohttp.ClientSession() as s, asyncio.timeout(2):
+            r = await s.get("http://api.test/")
+            assert await r.text() == "hello"
+            assert r.headers.get("Content-Length") == "5"
+
+
+@pytest.mark.asyncio
 async def test_redirect_and_raise_for_status_are_real():
     with aioresponses() as m:
         m.get("http://api.test/old", status=302, headers={"Location": "/new"})
