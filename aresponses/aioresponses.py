@@ -91,6 +91,9 @@ class CallbackResult:
         body = json.dumps(self.payload) if self.payload is not None else self.body
         headers = CIMultiDict({hdrs.CONTENT_TYPE: self.content_type})
         headers.update(self.headers or {})
+        # aioresponses ignores these; a real client would act on wrong ones
+        headers.popall(hdrs.CONTENT_LENGTH, None)
+        headers.popall(hdrs.TRANSFER_ENCODING, None)
         return web.Response(
             status=self.status,
             reason=self.reason,
