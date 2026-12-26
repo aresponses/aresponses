@@ -98,6 +98,11 @@ class CallbackResult:
         )
 
 
+_RESULT_FIELDS = [
+    p for p in inspect.signature(CallbackResult).parameters if p != "self"
+]
+
+
 class _Mock:
     def __init__(
         self,
@@ -396,6 +401,10 @@ class aioresponses:
                 return self._server._client_error_response(_Raise(e))
         if mock.exception is not None:
             return self._server._client_error_response(_Raise(mock.exception))
+        if not isinstance(result, CallbackResult):  # e.g. aioresponses' own
+            result = CallbackResult(
+                **{f: getattr(result, f, None) for f in _RESULT_FIELDS}
+            )
         return result.render()
 
     def _take(self, method: str, url: URL) -> _Mock | None:
