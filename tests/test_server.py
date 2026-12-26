@@ -1,5 +1,6 @@
 import asyncio
 import io
+import math
 import re
 import socket
 import sys
@@ -20,6 +21,7 @@ from aresponses.errors import (
     UnorderedRouteCallError,
     UnusedRouteError,
 )
+from aresponses.utils import ANY, _text_matches_pattern
 
 
 @pytest.mark.asyncio
@@ -115,7 +117,9 @@ async def test_repeated_request_headers(
         return web.json_response(
             {
                 "values": request.headers.getall("X-Value"),
-                "ssl": request.headers.getall("AResponsesIsSSL"),
+                "ssl_header": request.headers.getall("AResponsesIsSSL", []),
+                "scheme": request.scheme,
+                "url": str(request.url),
             }
         )
 
@@ -136,11 +140,15 @@ async def test_repeated_request_headers(
         async with session.get(f"{scheme}://foo.com", headers=headers) as response:
             assert await response.json() == {
                 "values": ["first", "second"],
-                "ssl": ["1" if scheme == "https" else ""],
+                "ssl_header": [],
+                "scheme": scheme,
+                "url": f"{scheme}://foo.com/",
             }
 
     actual_headers = list(headers.items()) if hasattr(headers, "items") else headers
     assert actual_headers == original_headers
+    assert aresponses.history[0].request.scheme == scheme
+    assert "AResponsesIsSSL" not in aresponses.history[0].request.headers
     aresponses.assert_plan_strictly_followed()
 
 
@@ -406,6 +414,7 @@ async def test_failure_no_match(aresponses, caplog):
     assert isinstance(exc_info.value, ServerDisconnectedError)
     assert "host_pattern=gogle.com" in str(exc_info.value)
     assert "no route matched GET google.com/api?q=1" in caplog.text
+    assert len(aresponses.history) == 1
     assert aresponses.history[0].route is None
 
     with pytest.raises(NoRouteFoundError, match=r"GET google\.com/api\?q=1"):
@@ -723,3 +732,426 @@ async def test_real_app_error_passes_through_as_500(aresponses):
                 assert response.status == 500
 
     aresponses.assert_plan_strictly_followed()
+
+
+@pytest.mark.asyncio
+async def test_unmatched_idempotent_request_is_not_retried(aresponses):
+    aresponses.add("foo.com", "/", "get", "hi")
+    async with aiohttp.ClientSession() as session:
+        async with session.get("http://foo.com/") as response:
+            assert await response.text() == "hi"
+        with pytest.raises(UnmatchedRequestError, match="no route matched"):
+            await session.get("http://foo.com/nope")
+        with pytest.raises(UnmatchedRequestError, match="no route matched"):
+            await session.head("http://foo.com/nope-head")
+
+    assert len(aresponses.history) == 3
+    assert len(aresponses._unmatched_requests) == 2
+
+
+@pytest.mark.asyncio
+async def test_handler_oserror_is_not_wrapped_as_client_oserror(aresponses):
+    def handler(request):
+        raise FileNotFoundError("fixture file missing")
+
+    aresponses.add("foo.com", response=handler)
+
+    async with aiohttp.ClientSession() as session:
+        with pytest.raises(FileNotFoundError, match="fixture file missing"):
+            await session.get("http://foo.com/")
+
+    aresponses.assert_plan_strictly_followed()
+
+
+@pytest.mark.asyncio
+async def test_concurrent_requests_with_body_pattern(aresponses):
+    aresponses.add("foo.com", "/", "post", "first", body_pattern="aa")
+    aresponses.add("foo.com", "/", "post", "second", body_pattern="bb")
+
+    async def slow_body(data: bytes):
+        yield data[:1]
+        await asyncio.sleep(0.03)
+        yield data[1:]
+
+    async with aiohttp.ClientSession() as session:
+        r1, r2 = await asyncio.gather(
+            session.post("http://foo.com/", data=slow_body(b"aa")),
+            session.post("http://foo.com/", data=slow_body(b"bb")),
+        )
+        assert await r1.text() == "first"
+        assert await r2.text() == "second"
+
+    aresponses.assert_plan_strictly_followed()
+
+
+@pytest.mark.asyncio
+async def test_concurrent_same_body_does_not_delete_other_route(aresponses):
+    aresponses.add("foo.com", "/", "post", "first", body_pattern="aa")
+    aresponses.add("foo.com", "/", "post", "second", body_pattern="bb")
+
+    async def slow_body(data: bytes):
+        yield data[:1]
+        await asyncio.sleep(0.03)
+        yield data[1:]
+
+    async with aiohttp.ClientSession() as session:
+        results = await asyncio.gather(
+            session.post("http://foo.com/", data=slow_body(b"aa")),
+            session.post("http://foo.com/", data=slow_body(b"aa")),
+            return_exceptions=True,
+        )
+        ok = [r for r in results if isinstance(r, aiohttp.ClientResponse)]
+        errs = [r for r in results if isinstance(r, UnmatchedRequestError)]
+        assert len(ok) == 1
+        assert await ok[0].text() == "first"
+        assert len(errs) == 1
+
+        async with session.post("http://foo.com/", data="bb") as response:
+            assert await response.text() == "second"
+
+    aresponses.assert_no_unused_routes()
+
+
+@pytest.mark.asyncio
+async def test_repeated_response_does_not_duplicate_cookies(aresponses):
+    resp = aresponses.Response(text="hi", headers={"X-Custom": "1"})
+    resp.set_cookie("sid", "123")
+    aresponses.add("foo.com", "/", "get", resp, repeat=3)
+
+    async with aiohttp.ClientSession() as session:
+        for _ in range(3):
+            async with session.get("http://foo.com/") as response:
+                assert await response.text() == "hi"
+                assert response.headers.getall("Set-Cookie") == ["sid=123; Path=/"]
+                assert response.headers.getall("X-Custom") == ["1"]
+
+    aresponses.assert_plan_strictly_followed()
+
+
+@pytest.mark.asyncio
+async def test_passthrough_preserves_redirects_chunked_and_compression(aresponses):
+    async def redir(request):
+        raise web.HTTPFound("/dest")
+
+    async def dest(request):
+        return web.Response(text="destination")
+
+    async def echo(request):
+        return web.Response(text=await request.text())
+
+    async def compressed(request):
+        r = web.Response(text="hello compressed world " * 20)
+        r.enable_compression(web.ContentCoding.gzip)
+        return r
+
+    async def set_cookie(request):
+        r = web.Response(text=request.headers.get("Cookie", ""))
+        r.set_cookie("session", "secret")
+        return r
+
+    app = web.Application()
+    app.router.add_get("/redir", redir)
+    app.router.add_get("/dest", dest)
+    app.router.add_post("/echo", echo)
+    app.router.add_get("/gz", compressed)
+    app.router.add_get("/cookie", set_cookie)
+
+    async def chunked():
+        yield b"hello "
+        yield b"world"
+
+    async with AiohttpTestServer(app) as server:
+        aresponses.add_local_passthrough()
+        async with aiohttp.ClientSession() as session:
+            async with session.get(
+                server.make_url("/redir"), allow_redirects=False
+            ) as response:
+                assert response.status == 302
+                assert response.headers["Location"] == "/dest"
+
+            async with session.get(
+                server.make_url("/redir"), allow_redirects=True
+            ) as response:
+                assert response.status == 200
+                assert await response.text() == "destination"
+                assert len(response.history) == 1
+
+            async with session.post(
+                server.make_url("/echo"), data=chunked()
+            ) as response:
+                assert response.status == 200
+                assert await response.text() == "hello world"
+
+            async with session.get(server.make_url("/gz")) as response:
+                assert response.status == 200
+                assert await response.text() == "hello compressed world " * 20
+
+        async with aiohttp.ClientSession(auto_decompress=False) as session:
+            async with session.get(server.make_url("/gz")) as response:
+                raw = await response.read()
+                assert response.headers.get("Content-Encoding") == "gzip"
+                assert raw[:2] == b"\x1f\x8b"
+
+        # cookies must not leak across independent caller sessions via passthrough
+        async with aiohttp.ClientSession() as session1:
+            async with session1.get(server.make_url("/cookie")) as response:
+                assert await response.text() == ""
+        async with aiohttp.ClientSession() as session2:
+            async with session2.get(server.make_url("/cookie")) as response:
+                assert await response.text() == ""
+
+        # passthrough reuses a single session
+        assert aresponses._passthrough_session is not None
+
+
+@pytest.mark.asyncio
+async def test_ipv6_connector_and_ipv6_mock_server():
+    async with aresponses_mod.ResponsesMockServer() as arsps:
+        arsps.add("foo.com", "/", "get", "v4-server")
+        connector = aiohttp.TCPConnector(family=socket.AF_INET6)
+        async with aiohttp.ClientSession(connector=connector) as session:
+            async with session.get("http://foo.com/") as response:
+                assert await response.text() == "v4-server"
+        arsps.assert_plan_strictly_followed()
+
+    async with aresponses_mod.ResponsesMockServer(host="::1") as arsps:
+        arsps.add("foo.com", "/", "get", "v6-server")
+        async with aiohttp.ClientSession() as session:
+            async with session.get("http://foo.com/") as response:
+                assert await response.text() == "v6-server"
+        arsps.assert_plan_strictly_followed()
+
+
+@pytest.mark.asyncio
+async def test_route_case_insensitivity_and_repeat_validation(aresponses):
+    route = aresponses_mod.Route(
+        method_pattern="GET", host_pattern="FOO.COM", path_pattern="/"
+    )
+    returned = aresponses.add(route=route, response="ok")
+    assert returned is route
+
+    async with aiohttp.ClientSession() as session:
+        async with session.get("http://foo.com/", headers={"Host": "FOO.COM"}) as r:
+            assert await r.text() == "ok"
+
+    assert route.calls == 1
+    aresponses.assert_plan_strictly_followed()
+
+    for bad_repeat in (0, -1, math.nan):
+        with pytest.raises(ValueError, match="repeat must be > 0"):
+            aresponses.add("foo.com", repeat=bad_repeat)
+
+
+@pytest.mark.asyncio
+async def test_infinite_route_before_finite_route_preserves_ordering(aresponses):
+    aresponses.add_local_passthrough()
+    aresponses.add("foo.com", "/a", "get", "a")
+    aresponses.add("foo.com", "/b", "get", "b")
+
+    async with aiohttp.ClientSession() as session:
+        async with session.get("http://foo.com/a") as response:
+            assert await response.text() == "a"
+        async with session.get("http://foo.com/b") as response:
+            assert await response.text() == "b"
+
+    aresponses.assert_called_in_order()
+    aresponses.assert_no_unused_routes(ignore_infinite_repeats=True)
+    aresponses.assert_all_requests_matched()
+
+
+@pytest.mark.asyncio
+async def test_exception_response_shorthand(aresponses):
+    aresponses.add(
+        "foo.com", "/inst", "get", aiohttp.ClientConnectionError("conn refused")
+    )
+    aresponses.add("foo.com", "/cls", "get", TimeoutError)
+
+    async with aiohttp.ClientSession() as session:
+        with pytest.raises(aiohttp.ClientConnectionError, match="conn refused"):
+            await session.get("http://foo.com/inst")
+        with pytest.raises(TimeoutError, match=r"^$"):
+            await session.get("http://foo.com/cls")
+
+    aresponses.assert_plan_strictly_followed()
+
+
+@pytest.mark.asyncio
+async def test_status_and_headers_shorthand(aresponses):
+    aresponses.add(
+        "foo.com",
+        "/json",
+        "get",
+        {"error": "not found"},
+        status=404,
+        headers={"X-Reason": "missing"},
+    )
+    aresponses.add(
+        "foo.com",
+        "/text",
+        "get",
+        "created",
+        status=201,
+        headers={"X-Id": "42"},
+    )
+    aresponses.add(
+        "foo.com",
+        "/callable",
+        "get",
+        lambda req: {"path": req.path},
+        status=202,
+    )
+    aresponses.add(
+        "foo.com",
+        "/helper",
+        "get",
+        aresponses.json_response({"ok": True}, status=206),
+    )
+
+    async with aiohttp.ClientSession() as session:
+        async with session.get("http://foo.com/json") as r:
+            assert r.status == 404
+            assert r.headers["X-Reason"] == "missing"
+            assert await r.json() == {"error": "not found"}
+
+        async with session.get("http://foo.com/text") as r:
+            assert r.status == 201
+            assert r.headers["X-Id"] == "42"
+            assert await r.text() == "created"
+
+        async with session.get("http://foo.com/callable") as r:
+            assert r.status == 202
+            assert await r.json() == {"path": "/callable"}
+
+        async with session.get("http://foo.com/helper") as r:
+            assert r.status == 206
+            assert await r.json() == {"ok": True}
+
+    aresponses.assert_plan_strictly_followed()
+
+    with pytest.raises(TypeError, match="cannot be combined"):
+        aresponses.add("foo.com", response=aresponses.Response(text="x"), status=201)
+    with pytest.raises(TypeError, match="cannot be combined"):
+        aresponses.add("foo.com", response=ValueError("x"), headers={"A": "1"})
+
+
+@pytest.mark.asyncio
+async def test_querystring_auto_detected_for_string_path(aresponses):
+    aresponses.add("foo.com", "/items?page=1", "get", "page1")
+
+    async with aiohttp.ClientSession() as session:
+        async with session.get("http://foo.com/items?page=1") as response:
+            assert await response.text() == "page1"
+
+    aresponses.assert_plan_strictly_followed()
+
+
+@pytest.mark.asyncio
+async def test_headers_pattern_and_match_fn(aresponses):
+    aresponses.add(
+        "foo.com",
+        "/secure",
+        "get",
+        "authorized",
+        headers_pattern={"Authorization": re.compile(r"^Bearer \w+$")},
+    )
+    aresponses.add(
+        "foo.com",
+        "/query",
+        "get",
+        "matched",
+        match_fn=lambda req: req.query.get("k") == "v",
+    )
+
+    async with aiohttp.ClientSession() as session:
+        with pytest.raises(UnmatchedRequestError, match="no route matched"):
+            await session.get("http://foo.com/secure")
+
+        async with session.get(
+            "http://foo.com/secure", headers={"authorization": "Bearer tok123"}
+        ) as r:
+            assert await r.text() == "authorized"
+
+        with pytest.raises(UnmatchedRequestError, match="no route matched"):
+            await session.get("http://foo.com/query?k=wrong")
+
+        async with session.get("http://foo.com/query?k=v") as r:
+            assert await r.text() == "matched"
+
+    aresponses.assert_no_unused_routes()
+
+
+@pytest.mark.asyncio
+async def test_clear_and_strict_mode():
+    async with aresponses_mod.ResponsesMockServer(strict=True) as arsps:
+        arsps.add("foo.com", "/unused", "get", "nope")
+        arsps.clear()
+        arsps.add("foo.com", "/used", "get", "yes")
+        async with aiohttp.ClientSession() as session:
+            async with session.get("http://foo.com/used") as r:
+                assert await r.text() == "yes"
+
+    with pytest.raises(UnusedRouteError, match="Unused Route"):
+        async with aresponses_mod.ResponsesMockServer(strict=True) as arsps:
+            arsps.add("foo.com", "/unused", "get", "nope")
+
+    # strict mode does not mask exceptions already raised inside the block
+    async def fail_inside_strict() -> None:
+        async with aresponses_mod.ResponsesMockServer(strict=True) as arsps:
+            arsps.add("foo.com", "/unused", "get", "nope")
+            raise RuntimeError("boom")
+
+    with pytest.raises(RuntimeError, match="boom"):
+        await fail_inside_strict()
+
+
+@pytest.mark.asyncio
+async def test_body_decoded_once_across_multiple_routes(aresponses, monkeypatch):
+    decode_calls = 0
+    real_decode = aresponses_mod.main._decode
+
+    def counting_decode(request, body):
+        nonlocal decode_calls
+        decode_calls += 1
+        return real_decode(request, body)
+
+    monkeypatch.setattr(aresponses_mod.main, "_decode", counting_decode)
+
+    aresponses.add("foo.com", "/", "post", "1", body_pattern="one")
+    aresponses.add("foo.com", "/", "post", "2", body_pattern="two")
+    aresponses.add("foo.com", "/", "post", "3", body_pattern="three")
+
+    async with aiohttp.ClientSession() as session:
+        async with session.post("http://foo.com/", data="three") as r:
+            assert await r.text() == "3"
+
+    assert decode_calls == 1
+
+
+def test_top_level_exports_and_any_fast_path():
+    for name in (
+        "ANY",
+        "AresponsesAssertionError",
+        "NoRouteFoundError",
+        "RawResponse",
+        "Response",
+        "ResponsesMockServer",
+        "Route",
+        "RoutingLog",
+        "UnmatchedRequestError",
+        "UnorderedRouteCallError",
+        "UnusedRouteError",
+        "aresponses",
+        "json_response",
+    ):
+        assert hasattr(aresponses_mod, name)
+
+    assert _text_matches_pattern(ANY, "line1\nline2")
+
+
+@pytest.mark.asyncio
+async def test_runner_debug_defaults_false():
+    async with aresponses_mod.ResponsesMockServer() as arsps:
+        assert arsps.runner is not None
+        assert arsps.runner._kwargs["debug"] is False
+        assert arsps.runner.server is not None
+        assert arsps.runner.server._kwargs["debug"] is False

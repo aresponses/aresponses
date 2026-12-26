@@ -378,10 +378,9 @@ class aioresponses:
             return await self._passthrough(request)
 
         body = await request.read()  # like a real server, take the upload first
-        scheme = "https" if request.headers["AResponsesIsSSL"] else "http"
         url = normalize_url(
             # rel_url, not raw_path: through a proxy= the target is the whole URL
-            URL(f"{scheme}://{request.host}{request.rel_url}", encoded=True)
+            URL(f"{request.scheme}://{request.host}{request.rel_url}", encoded=True)
         )
         if url == call.url.with_fragment(None):  # not a redirect
             url = call.url  # callbacks see the fragment, which never reaches us

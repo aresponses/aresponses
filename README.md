@@ -22,16 +22,20 @@ Add routes and responses via the `aresponses.add` method:
 
 ```python
 def add(
-    host_pattern=ANY, 
-    path_pattern=ANY, 
-    method_pattern=ANY, 
-    response="", 
-    *, 
-    route=None, 
-    body_pattern=ANY, 
-    match_querystring=False, 
-    repeat=1
-    )
+    host_pattern=ANY,
+    path_pattern=ANY,
+    method_pattern=ANY,
+    response="",
+    *,
+    route=None,
+    body_pattern=ANY,
+    headers_pattern=None,
+    match_querystring=None,
+    match_fn=None,
+    repeat=1,
+    status=None,
+    headers=None,
+)
 ```
 
 When a request is received the first matching response will be returned
@@ -178,8 +182,6 @@ async def test_history(aresponses):
 
 #### Context manager usage
 ```python
-import asyncio
-
 import aiohttp
 import pytest
 import aresponses
@@ -187,20 +189,18 @@ import aresponses
 
 @pytest.mark.asyncio
 async def test_foo():
-    loop = asyncio.get_running_loop()
-    async with aresponses.ResponsesMockServer(loop=loop) as arsps:
-        arsps.add('foo.com', '/', 'get', 'hi there!!')
-        arsps.add(arsps.ANY, '/', 'get', arsps.Response(text='hey!'))
-        
-        async with aiohttp.ClientSession(loop=loop) as session:
-            async with session.get('http://foo.com') as response:
+    async with aresponses.ResponsesMockServer() as arsps:
+        arsps.add("foo.com", "/", "get", "hi there!!")
+        arsps.add(arsps.ANY, "/", "get", arsps.Response(text="hey!"))
+
+        async with aiohttp.ClientSession() as session:
+            async with session.get("http://foo.com") as response:
                 text = await response.text()
-                assert text == 'hi there!!'
-            
-            async with session.get('https://google.com') as response:
+                assert text == "hi there!!"
+
+            async with session.get("https://google.com") as response:
                 text = await response.text()
-                assert text == 'hey!'
-        
+                assert text == "hey!"
 ```
 
 #### working with [pytest-aiohttp](https://github.com/aio-libs/pytest-aiohttp)
