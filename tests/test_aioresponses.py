@@ -181,6 +181,14 @@ async def test_framing_headers_follow_the_body(header):
             assert r.headers.get("Content-Length") == "5"
 
 
+def test_adding_mocks_leaves_uuid4_alone(monkeypatch):
+    ids = iter(["first-id-the-app-expects"])
+    monkeypatch.setattr("uuid.uuid4", lambda: next(ids))
+    with aioresponses() as m:
+        m.get("http://api.test/")
+    assert next(ids) == "first-id-the-app-expects"
+
+
 @pytest.mark.asyncio
 async def test_redirect_and_raise_for_status_are_real():
     with aioresponses() as m:
