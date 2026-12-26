@@ -157,7 +157,25 @@ class ResponsesMockServer(BaseTestServer):
         super().__init__(host=host, **kwargs)
 
     async def _make_runner(self, debug: bool = True, **kwargs: Any) -> ServerRunner:
-        srv = Server(self._handler, loop=self._loop, debug=True, **kwargs)
+        def request_factory(message, payload, protocol, writer, task):
+            # no upload size limit (aiohttp's default is 1 MiB)
+            return BaseRequest(
+                message,
+                payload,
+                protocol,
+                writer,
+                task,
+                asyncio.get_running_loop(),
+                client_max_size=0,
+            )
+
+        srv = Server(
+            self._handler,
+            loop=self._loop,
+            debug=True,
+            request_factory=request_factory,
+            **kwargs,
+        )
         return ServerRunner(srv, debug=debug, **kwargs)
 
     async def _handler(self, request: BaseRequest) -> StreamResponse:

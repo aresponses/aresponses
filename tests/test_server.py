@@ -1,4 +1,5 @@
 import asyncio
+import io
 import re
 import socket
 import sys
@@ -209,6 +210,19 @@ async def test_works_while_sockets_are_blocked():
         pytest.raises(pytest_socket.SocketBlockedError, match="tried to use socket"),
     ):
         socket.socket(socket.AF_INET)
+
+
+@pytest.mark.asyncio
+async def test_large_upload(aresponses):
+    async def size(request):
+        return aresponses.Response(text=str(len(await request.read())))
+
+    aresponses.add("foo.com", "/", "post", size)
+    async with aiohttp.ClientSession() as session:
+        async with session.post(
+            "http://foo.com", data=io.BytesIO(b"x" * 5 * 2**20)
+        ) as response:
+            assert await response.text() == str(5 * 2**20)
 
 
 @pytest.mark.asyncio
