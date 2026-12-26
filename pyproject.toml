@@ -55,12 +55,15 @@ aresponses = ["py.typed"]
 
 [tool.setuptools_scm]
 
-[tool.pytest]
+[tool.pytest.ini_options]
 addopts = ["--tb=short", "--durations=5"]
 norecursedirs = ["build", "dist"]
 asyncio_mode = "strict"
 asyncio_default_fixture_loop_scope = "function"
-filterwarnings = ["error"]
+filterwarnings = [
+    "error",
+    "ignore:Unknown config option. asyncio_default_fixture_loop_scope:pytest.PytestConfigWarning",
+]
 
 [tool.ruff.format]
 exclude = ["*.md"]  # leave hand-written README examples alone

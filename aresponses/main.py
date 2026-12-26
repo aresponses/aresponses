@@ -1,7 +1,9 @@
 import asyncio
+import contextlib
 import inspect
 import ipaddress
 import itertools
+import json
 import logging
 import math
 import re
@@ -11,11 +13,22 @@ from copy import copy, deepcopy
 from dataclasses import dataclass
 from typing import Any, NamedTuple, Self
 
+import aiohttp.client
+import aiohttp.http_parser
 import pytest_asyncio
-from aiohttp import ClientSession, DummyCookieJar, web
+from aiohttp import (
+    ClientConnectorError,
+    ClientOSError,
+    ClientSession,
+    DummyCookieJar,
+    HttpVersion11,
+    ServerDisconnectedError,
+    web,
+)
 from aiohttp.client_reqrep import ClientRequest, ClientResponse
 from aiohttp.connector import TCPConnector
 from aiohttp.test_utils import BaseTestServer
+from aiohttp.tracing import Trace
 from aiohttp.typedefs import LooseHeaders
 from aiohttp.web_request import BaseRequest
 from aiohttp.web_response import StreamResponse, json_response
@@ -51,16 +64,29 @@ _HOP_BY_HOP_HEADERS = frozenset(
         "connection",
         "content-length",
         "keep-alive",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "proxy-connection",
+        "te",
+        "trailer",
         "transfer-encoding",
+        "upgrade",
     }
 )
 
-# aiohttp's local Server auto-decompresses incoming requests, so drop Content-Encoding
-# when forwarding the decoded body upstream
-_PASSTHROUGH_REQUEST_STRIP_HEADERS = _HOP_BY_HOP_HEADERS | {"content-encoding"}
+# encodings aiohttp's HttpParser automatically decompresses on incoming requests
+_AUTO_DECOMPRESSED_ENCODINGS = frozenset(
+    {"gzip", "deflate", "br"}
+    | ({"zstd"} if hasattr(aiohttp.http_parser, "HAS_ZSTD") else set())
+)
+
+# auto-generated aiohttp client request headers to avoid injecting when absent
+_AUTO_REQUEST_HEADERS = ("Accept", "Accept-Encoding", "Content-Type", "User-Agent")
 
 # longest part of a request body shown in an error
 _MAX_BODY_SHOWN = 200
+
+_CLIENT_ERROR_IDS = itertools.count()
 
 
 class _PropagatedError(Exception):
@@ -70,6 +96,214 @@ class _PropagatedError(Exception):
         self.error = error
 
 
+def _needs_propagation_wrapper(error: Exception) -> bool:
+    if isinstance(error, ServerDisconnectedError):
+        return True
+    if isinstance(error, ClientConnectorError):
+        return False
+    if isinstance(error, ClientOSError):
+        return True
+    if isinstance(error, OSError):
+        return not (error.errno is None and isinstance(error, TimeoutError))
+    return False
+
+
+def _hop_by_hop_names(headers: Any) -> frozenset[str]:
+    extra: set[str] = set()
+    for value in headers.getall("Connection", ()):
+        for token in value.split(","):
+            name = token.strip().lower()
+            if name:
+                extra.add(name)
+    return _HOP_BY_HOP_HEADERS | extra if extra else _HOP_BY_HOP_HEADERS
+
+
+@dataclass
+class _AiohttpOriginals:
+    resolve_host: Any
+    convert_hosts: Any
+    is_ssl: Any
+    init: Any
+    start: Any
+    request: Any
+    send_request_exception: Any
+    build_client_middlewares: Any
+    direct_request_cls: type[ClientRequest]
+    direct_response_cls: type[ClientResponse]
+
+
+_ACTIVE_SERVERS: list["ResponsesMockServer"] = []
+_ORIGINALS: _AiohttpOriginals | None = None
+
+
+def _install_patches() -> _AiohttpOriginals:
+    global _ORIGINALS
+    if _ORIGINALS is not None:
+        return _ORIGINALS
+
+    orig_resolve_host = TCPConnector._resolve_host
+    orig_convert_hosts = getattr(TCPConnector, "_convert_hosts_to_addr_infos", None)
+    orig_is_ssl = ClientRequest.is_ssl
+    orig_init = ClientRequest.__init__
+    orig_start = ClientResponse.start
+    orig_request = ClientSession._request
+    orig_send_request_exception = Trace.send_request_exception
+    orig_build_middlewares = getattr(aiohttp.client, "build_client_middlewares", None)
+
+    class _DirectClientRequest(ClientRequest):
+        __init__ = orig_init
+
+        def is_ssl(slf) -> bool:
+            return orig_is_ssl(slf)
+
+    class _DirectClientResponse(ClientResponse):
+        start = orig_start
+
+    async def _resolver_mock(_self, host, port, traces=None):
+        active = _ACTIVE_SERVERS[-1]
+        return [
+            {
+                "hostname": host,
+                "host": active._server_host,
+                "port": active.port,
+                "family": active._server_family,
+                "proto": 0,
+                "flags": 0,
+            }
+        ]
+
+    TCPConnector._resolve_host = _resolver_mock  # ty: ignore[invalid-assignment]
+
+    if orig_convert_hosts is not None:
+
+        def _convert_hosts_mock(_self, hosts):
+            if len(hosts) == 1:
+                host = hosts[0]["host"]
+                port = hosts[0]["port"]
+                for server in reversed(_ACTIVE_SERVERS):
+                    if host == server._server_host and port == server.port:
+                        return [
+                            (
+                                server._server_family,
+                                socket.SOCK_STREAM,
+                                socket.IPPROTO_TCP,
+                                "",
+                                server._server_addr,
+                            )
+                        ]
+            return orig_convert_hosts(_self, hosts)
+
+        TCPConnector._convert_hosts_to_addr_infos = _convert_hosts_mock  # ty: ignore[invalid-assignment]
+
+    def _is_ssl_mock(_self):
+        return False
+
+    ClientRequest.is_ssl = _is_ssl_mock  # ty: ignore[invalid-assignment]
+
+    def _init_mock(_self, *largs, **kwargs):
+        orig_init(_self, *largs, **kwargs)
+        is_ssl = "1" if orig_is_ssl(_self) else ""
+        _self.headers[_SSL_HEADER] = is_ssl
+
+    ClientRequest.__init__ = _init_mock  # ty: ignore[invalid-assignment]
+
+    async def _start_mock(_self, connection):
+        response = await orig_start(_self, connection)
+        error_id = _self.headers.get(_CLIENT_ERROR_HEADER)
+        if error_id is not None:
+            for server in reversed(_ACTIVE_SERVERS):
+                error = server._client_errors.pop(error_id, None)
+                if error is not None:
+                    _self.close()
+                    if _needs_propagation_wrapper(error):
+                        raise _PropagatedError(error)
+                    raise error
+        return response
+
+    ClientResponse.start = _start_mock  # ty: ignore[invalid-assignment]
+
+    async def _request_mock(_self, *args, **kwargs):
+        try:
+            return await orig_request(_self, *args, **kwargs)
+        except _PropagatedError as wrapper:
+            propagated = wrapper.error
+        raise propagated
+
+    ClientSession._request = _request_mock  # ty: ignore[invalid-assignment]
+
+    async def _send_request_exception_mock(trace_self, method, url, headers, exception):
+        if isinstance(exception, _PropagatedError):
+            exception = exception.error
+        return await orig_send_request_exception(
+            trace_self, method, url, headers, exception
+        )
+
+    Trace.send_request_exception = _send_request_exception_mock  # ty: ignore[invalid-assignment]
+
+    if orig_build_middlewares is not None:
+
+        def _build_middlewares_mock(handler, middlewares):
+            if not middlewares:
+                return orig_build_middlewares(handler, middlewares)
+
+            propagated: list[Exception] = []
+
+            async def _unwrap_handler(req):
+                try:
+                    return await handler(req)
+                except _PropagatedError as wrapper:
+                    err = wrapper.error
+                    propagated.append(err)
+                raise err
+
+            chain = orig_build_middlewares(_unwrap_handler, middlewares)
+
+            async def _rewrap_handler(req):
+                try:
+                    return await chain(req)
+                except Exception as exc:
+                    if any(exc is e for e in propagated):
+                        raise _PropagatedError(exc) from None
+                    raise
+
+            return _rewrap_handler
+
+        aiohttp.client.build_client_middlewares = _build_middlewares_mock  # ty: ignore[invalid-assignment]
+
+    _ORIGINALS = _AiohttpOriginals(
+        resolve_host=orig_resolve_host,
+        convert_hosts=orig_convert_hosts,
+        is_ssl=orig_is_ssl,
+        init=orig_init,
+        start=orig_start,
+        request=orig_request,
+        send_request_exception=orig_send_request_exception,
+        build_client_middlewares=orig_build_middlewares,
+        direct_request_cls=_DirectClientRequest,
+        direct_response_cls=_DirectClientResponse,
+    )
+    return _ORIGINALS
+
+
+def _uninstall_patches() -> None:
+    global _ORIGINALS
+    if _ORIGINALS is None:
+        return
+    originals = _ORIGINALS
+    _ORIGINALS = None
+
+    TCPConnector._resolve_host = originals.resolve_host
+    if originals.convert_hosts is not None:
+        TCPConnector._convert_hosts_to_addr_infos = originals.convert_hosts
+    ClientRequest.is_ssl = originals.is_ssl
+    ClientRequest.__init__ = originals.init
+    ClientResponse.start = originals.start
+    ClientSession._request = originals.request
+    Trace.send_request_exception = originals.send_request_exception
+    if originals.build_client_middlewares is not None:
+        aiohttp.client.build_client_middlewares = originals.build_client_middlewares
+
+
 class _DirectTCPConnector(TCPConnector):
     def __init__(self, resolve_host: Any, **kwargs: Any) -> None:
         super().__init__(**kwargs)
@@ -77,6 +311,17 @@ class _DirectTCPConnector(TCPConnector):
 
     def _resolve_host(self, *args: Any, **kwargs: Any) -> Any:  # type: ignore[override]
         return self._direct_resolve_host(self, *args, **kwargs)
+
+    def _close(self, *args: Any, **kwargs: Any) -> Any:  # type: ignore[override]
+        if not args and not kwargs:
+            # aiohttp 3.9's close() does not wait for SSL transport shutdown
+            for conns in self._conns.values():
+                for proto, _ in conns:
+                    if proto.transport is not None and proto.transport.get_extra_info(
+                        "sslcontext"
+                    ):
+                        proto.transport.abort()
+        return super()._close(*args, **kwargs)
 
 
 def _host_family(host: str) -> socket.AddressFamily:
@@ -306,10 +551,30 @@ class ResponsesMockServer(BaseTestServer):
         self._first_unordered_route: Route | None = None
         self._history: list[RoutingLog] = []
         self._client_errors: dict[str, Exception] = {}
-        self._client_error_ids = itertools.count()
         self._passthrough_session: ClientSession | None = None
-        self._direct_request_cls: type[ClientRequest] | None = None
-        super().__init__(host=host, **kwargs)
+        self._originals: _AiohttpOriginals | None = None
+        self._entered = False
+        self._server_host = ""
+        self._server_family = socket.AF_UNSPEC
+        self._server_addr: tuple[Any, ...] = ()
+        super().__init__(host=host.strip("[]"), **kwargs)
+
+    async def start_server(
+        self, loop: asyncio.AbstractEventLoop | None = None, **kwargs: Any
+    ) -> None:
+        try:
+            await super().start_server(loop=loop, **kwargs)
+        except ValueError:
+            if (
+                _host_family(self.host) != socket.AF_INET6
+                or not self.port
+                or not self.scheme
+                or self.runner is None
+                or not self.runner.addresses
+            ):
+                raise
+            # aiohttp 3.9 didn't bracket IPv6 hosts when building self._root
+            self._root = URL(f"{self.scheme}://[{self.host.strip('[]')}]:{self.port}")
 
     def clear(self) -> None:
         """Reset all routes, history, and recorded errors."""
@@ -365,6 +630,15 @@ class ResponsesMockServer(BaseTestServer):
             del clean_headers[_SSL_HEADER]
             request = request.clone(scheme=scheme, headers=clean_headers)
 
+        expect = request.headers.get("Expect")
+        if expect is not None and request.version == HttpVersion11:
+            if expect.lower() == "100-continue":
+                await request.writer.write(b"HTTP/1.1 100 Continue\r\n\r\n")
+                if hasattr(request.writer, "output_size"):
+                    request.writer.output_size = 0
+            else:
+                raise web.HTTPExpectationFailed(text=f"Unknown Expect: {expect}")
+
         route = response = None
         error: Exception | None = None
         try:
@@ -373,24 +647,26 @@ class ResponsesMockServer(BaseTestServer):
                 error = await self._unmatched_error(request, show_body=body_mismatch)
             else:
                 route = entry.route
-                try:
-                    response = await self._prepare_response(
-                        request,
-                        entry.response,
-                        status=entry.status,
-                        headers=entry.headers,
-                    )
-                except web.HTTPException as http_exc:
-                    response = http_exc
+                response = await self._prepare_response(
+                    request,
+                    entry.response,
+                    status=entry.status,
+                    headers=entry.headers,
+                )
+        except web.HTTPException as http_exc:
+            response = http_exc
         except Exception as e:  # noqa: BLE001 - re-raised in the client
             # a bug in the mock (or simulated failure): raise it in the test
             logger.warning("aresponses: mock handler raised %r", e)
             error = e
         # ensures the request content is loaded even if the handler didn't
         # need it. This makes it available in `aresponses.history`
-        await request.read()
+        with contextlib.suppress(web.HTTPRequestEntityTooLarge):
+            await request.read()
         self._history.append(RoutingLog(request, route, response))
         if error is not None:
+            if request.writer.output_size > 0:
+                raise error
             return self._client_error_response(error)
         assert response is not None
         if isinstance(response, web.HTTPException):
@@ -426,7 +702,7 @@ class ResponsesMockServer(BaseTestServer):
 
     def _client_error_response(self, error: Exception) -> web.Response:
         """A response the patched client turns back into `error`."""
-        error_id = str(next(self._client_error_ids))
+        error_id = str(next(_CLIENT_ERROR_IDS))
         self._client_errors[error_id] = error
         return self.Response(
             status=500,
@@ -592,20 +868,28 @@ class ResponsesMockServer(BaseTestServer):
             )
 
         if isinstance(result, (dict, list)):
+            parsed_headers = CIMultiDict(headers) if headers is not None else None
+            if parsed_headers is not None and "content-type" in parsed_headers:
+                return self.Response(
+                    body=json.dumps(result).encode("utf-8"),
+                    status=200 if status is None else status,
+                    headers=parsed_headers,
+                )
             return json_response(
                 data=result,
                 status=200 if status is None else status,
-                headers=headers,
+                headers=parsed_headers,
             )
 
         raise TypeError(f"aresponses: unsupported response type {type(result)!r}")
 
     def _get_passthrough_session(self) -> ClientSession:
         if self._passthrough_session is None:
-            assert self._direct_request_cls is not None
+            assert self._originals is not None
             self._passthrough_session = ClientSession(
-                connector=_DirectTCPConnector(self._old_resolver_mock),
-                request_class=self._direct_request_cls,
+                connector=_DirectTCPConnector(self._originals.resolve_host),
+                request_class=self._originals.direct_request_cls,
+                response_class=self._originals.direct_response_cls,
                 auto_decompress=False,
                 cookie_jar=DummyCookieJar(),
             )
@@ -614,23 +898,37 @@ class ResponsesMockServer(BaseTestServer):
     async def passthrough(self, request: BaseRequest) -> web.Response:
         """Make non-mocked network request"""
         url = URL(f"{request.scheme}://{request.host}{request.raw_path}", encoded=True)
+        strip_request_headers = _hop_by_hop_names(request.headers) | {"expect"}
+        if (
+            request.headers.get("Content-Encoding", "").lower()
+            in _AUTO_DECOMPRESSED_ENCODINGS
+        ):
+            strip_request_headers |= {"content-encoding"}
         request_headers = CIMultiDict(
             (k, v)
             for k, v in request.headers.items()
-            if k.lower() not in _PASSTHROUGH_REQUEST_STRIP_HEADERS
+            if k.lower() not in strip_request_headers
         )
+        skip_auto_headers = tuple(
+            h for h in _AUTO_REQUEST_HEADERS if h not in request_headers
+        )
+        body = await request.read()
         session = self._get_passthrough_session()
         async with session.request(
             request.method,
             url,
             headers=request_headers,
-            data=await request.read(),
+            skip_auto_headers=skip_auto_headers,
+            data=body or None,
             allow_redirects=False,
         ) as r:
+            strip_response_headers = _hop_by_hop_names(r.headers)
+            if request.method.upper() == "HEAD":
+                strip_response_headers -= {"content-length"}
             response_headers = CIMultiDict(
                 (k, v)
                 for k, v in r.headers.items()
-                if k.lower() not in _HOP_BY_HOP_HEADERS
+                if k.lower() not in strip_response_headers
             )
             data = await r.read()
             return self.Response(
@@ -638,129 +936,40 @@ class ResponsesMockServer(BaseTestServer):
             )
 
     async def __aenter__(self) -> Self:
-        await self.start_server(loop=self._loop)
+        if self._entered:
+            raise RuntimeError("ResponsesMockServer cannot be entered more than once")
+        self._entered = True
+        try:
+            await self.start_server(loop=self._loop)
+        except BaseException:
+            await self.close()
+            raise
 
         bound_addr = (
             self.runner.addresses[0]
             if self.runner is not None and self.runner.addresses
             else None
         )
-        server_host = str(bound_addr[0]) if bound_addr else self.host.strip("[]")
-        server_family = _host_family(server_host)
-
-        self._old_resolver_mock = TCPConnector._resolve_host
-
-        async def _resolver_mock(_self, host, port, traces=None):
-            return [
-                {
-                    "hostname": host,
-                    "host": server_host,
-                    "port": self.port,
-                    "family": server_family,
-                    "proto": 0,
-                    "flags": 0,
-                }
-            ]
-
-        TCPConnector._resolve_host = _resolver_mock  # ty: ignore[invalid-assignment]
-
-        self._old_convert_hosts = getattr(
-            TCPConnector, "_convert_hosts_to_addr_infos", None
+        self._server_host = str(bound_addr[0]) if bound_addr else self.host.strip("[]")
+        self._server_family = _host_family(self._server_host)
+        self._server_addr = (
+            (self._server_host, self.port, 0, 0)
+            if self._server_family == socket.AF_INET6
+            else (self._server_host, self.port)
         )
-        if self._old_convert_hosts is not None:
-            old_convert_hosts = self._old_convert_hosts
-            server_addr: tuple[Any, ...] = (
-                (server_host, self.port, 0, 0)
-                if server_family == socket.AF_INET6
-                else (server_host, self.port)
-            )
 
-            def _convert_hosts_mock(_self, hosts):
-                if (
-                    len(hosts) == 1
-                    and hosts[0]["host"] == server_host
-                    and hosts[0]["port"] == self.port
-                ):
-                    return [
-                        (
-                            server_family,
-                            socket.SOCK_STREAM,
-                            socket.IPPROTO_TCP,
-                            "",
-                            server_addr,
-                        )
-                    ]
-                return old_convert_hosts(_self, hosts)
-
-            TCPConnector._convert_hosts_to_addr_infos = _convert_hosts_mock  # ty: ignore[invalid-assignment]
-
-        self._old_is_ssl = ClientRequest.is_ssl
-
-        def new_is_ssl(_self):
-            return False
-
-        ClientRequest.is_ssl = new_is_ssl  # ty: ignore[invalid-assignment]
-
-        # store whether a request was an SSL request in the internal header
-        self._old_init = ClientRequest.__init__
-
-        def new_init(_self, *largs, **kwargs):
-            self._old_init(_self, *largs, **kwargs)
-
-            is_ssl = "1" if self._old_is_ssl(_self) else ""
-            _self.headers[_SSL_HEADER] = is_ssl
-
-        ClientRequest.__init__ = new_init  # ty: ignore[invalid-assignment]
-
-        old_init = self._old_init
-        old_is_ssl = self._old_is_ssl
-
-        class _DirectClientRequest(ClientRequest):
-            __init__ = old_init
-
-            def is_ssl(slf) -> bool:
-                return old_is_ssl(slf)
-
-        self._direct_request_cls = _DirectClientRequest
-
-        # raise errors from the mock server (e.g. no route matched) in the client
-        self._old_start = ClientResponse.start
-
-        async def new_start(_self, connection):
-            response = await self._old_start(_self, connection)
-            error_id = _self.headers.get(_CLIENT_ERROR_HEADER)
-            if error_id is not None:
-                error = self._client_errors.pop(error_id, None)
-                if error is not None:
-                    _self.close()
-                    raise _PropagatedError(error)
-            return response
-
-        ClientResponse.start = new_start  # ty: ignore[invalid-assignment]
-
-        self._old_request = ClientSession._request
-
-        async def new_request(_self, *args, **kwargs):
-            try:
-                return await self._old_request(_self, *args, **kwargs)
-            except _PropagatedError as wrapper:
-                err = wrapper.error
-                if err.__cause__ is not None:
-                    raise err from err.__cause__
-                raise err from None
-
-        ClientSession._request = new_request  # ty: ignore[invalid-assignment]
+        _ACTIVE_SERVERS.append(self)
+        self._originals = _install_patches()
 
         return self
 
     async def __aexit__(self, exc_type, exc_value, traceback) -> None:
-        TCPConnector._resolve_host = self._old_resolver_mock
-        if self._old_convert_hosts is not None:
-            TCPConnector._convert_hosts_to_addr_infos = self._old_convert_hosts
-        ClientRequest.is_ssl = self._old_is_ssl
-        ClientRequest.__init__ = self._old_init
-        ClientResponse.start = self._old_start
-        ClientSession._request = self._old_request
+        if self in _ACTIVE_SERVERS:
+            _ACTIVE_SERVERS.remove(self)
+        if not _ACTIVE_SERVERS:
+            _uninstall_patches()
+
+        self._client_errors.clear()
 
         try:
             if self._passthrough_session is not None:

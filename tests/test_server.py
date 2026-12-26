@@ -1322,3 +1322,346 @@ async def test_body_pattern_uses_identity_for_any(aresponses, monkeypatch):
         assert decode_calls == 1
 
     aresponses.assert_plan_strictly_followed()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("exc_factory", "expected_cls"),
+    [
+        (
+            lambda: aiohttp.ClientConnectionError("refused"),
+            aiohttp.ClientConnectionError,
+        ),
+        (lambda: aiohttp.ClientOSError("os err"), aiohttp.ClientOSError),
+        (lambda: FileNotFoundError("missing"), FileNotFoundError),
+        (lambda: ValueError("bad"), ValueError),
+        (lambda: TimeoutError("slow"), TimeoutError),
+    ],
+)
+async def test_error_propagation_preserves_traces_and_middlewares(
+    aresponses, exc_factory, expected_cls
+):
+    trace_excs: list[Exception] = []
+    trace_config = aiohttp.TraceConfig()
+
+    async def on_exc(session, ctx, params):
+        trace_excs.append(params.exception)
+
+    trace_config.on_request_exception.append(on_exc)
+
+    mw_excs: list[Exception] = []
+    supports_mw = "middlewares" in aiohttp.ClientSession.__init__.__code__.co_varnames
+    if supports_mw:
+
+        async def record_mw(req, handler):
+            try:
+                return await handler(req)
+            except Exception as exc:
+                mw_excs.append(exc)
+                raise
+
+        session = aiohttp.ClientSession(
+            trace_configs=[trace_config], middlewares=(record_mw,)
+        )
+    else:
+        session = aiohttp.ClientSession(trace_configs=[trace_config])
+
+    aresponses.add("foo.com", "/err", "get", exc_factory())
+
+    async with session:
+        with pytest.raises(expected_cls, match=r".+"):
+            await session.get("http://foo.com/err")
+        with pytest.raises(UnmatchedRequestError, match="no route matched"):
+            await session.get("http://foo.com/unmatched")
+
+    assert [type(e) for e in trace_excs] == [expected_cls, UnmatchedRequestError]
+    if supports_mw:
+        assert [type(e) for e in mw_excs] == [expected_cls, UnmatchedRequestError]
+
+
+@pytest.mark.asyncio
+async def test_handler_exception_preserves_implicit_and_explicit_chaining(aresponses):
+    def implicit_value_error(request):
+        try:
+            raise ZeroDivisionError("root")
+        except ZeroDivisionError:
+            raise ValueError("implicit-val")  # noqa: B904
+
+    def implicit_os_error(request):
+        try:
+            raise ZeroDivisionError("root")
+        except ZeroDivisionError:
+            raise FileNotFoundError("implicit-os")  # noqa: B904
+
+    def explicit_os_error(request):
+        try:
+            raise ZeroDivisionError("root")
+        except ZeroDivisionError as err:
+            raise FileNotFoundError("explicit-os") from err
+
+    aresponses.add("foo.com", "/iv", "get", implicit_value_error)
+    aresponses.add("foo.com", "/io", "get", implicit_os_error)
+    aresponses.add("foo.com", "/eo", "get", explicit_os_error)
+
+    async with aiohttp.ClientSession() as session:
+        with pytest.raises(ValueError, match="implicit-val") as iv_info:
+            await session.get("http://foo.com/iv")
+        assert isinstance(iv_info.value.__context__, ZeroDivisionError)
+        assert iv_info.value.__suppress_context__ is False
+
+        with pytest.raises(FileNotFoundError, match="implicit-os") as io_info:
+            await session.get("http://foo.com/io")
+        assert isinstance(io_info.value.__context__, ZeroDivisionError)
+        assert io_info.value.__suppress_context__ is False
+
+        with pytest.raises(FileNotFoundError, match="explicit-os") as eo_info:
+            await session.get("http://foo.com/eo")
+        assert isinstance(eo_info.value.__cause__, ZeroDivisionError)
+
+    aresponses.assert_plan_strictly_followed()
+
+
+@pytest.mark.asyncio
+async def test_passthrough_header_fidelity(aresponses):
+    seen_headers: list[dict[str, str]] = []
+
+    async def inspect_headers(request):
+        seen_headers.append(dict(request.headers))
+        return web.Response(
+            text="ok",
+            headers={
+                "Connection": "X-Hop-Resp",
+                "X-Hop-Resp": "drop-me",
+                "X-End-To-End": "keep-me",
+            },
+        )
+
+    async def head_handler(request):
+        return web.Response(headers={"Content-Length": "4321"})
+
+    async def echo_encoding(request):
+        return web.json_response(
+            {
+                "ce": request.headers.get("Content-Encoding"),
+                "body": (await request.read()).decode("latin1"),
+            }
+        )
+
+    app = web.Application()
+    app.router.add_route("*", "/inspect", inspect_headers)
+    app.router.add_head("/head", head_handler)
+    app.router.add_post("/enc", echo_encoding)
+
+    async with AiohttpTestServer(app) as server:
+        aresponses.add_local_passthrough()
+        async with aiohttp.ClientSession() as session:
+            for method in ("GET", "OPTIONS", "DELETE"):
+                seen_headers.clear()
+                async with session.request(
+                    method,
+                    server.make_url("/inspect"),
+                    headers={"Connection": "X-Hop-Req", "X-Hop-Req": "drop-me"},
+                ) as r:
+                    assert r.status == 200
+                    assert r.headers.get("X-End-To-End") == "keep-me"
+                    assert "X-Hop-Resp" not in r.headers
+                if method != "DELETE":
+                    assert "Content-Length" not in seen_headers[0]
+                assert "Content-Type" not in seen_headers[0]
+                assert "X-Hop-Req" not in seen_headers[0]
+
+            async with session.head(server.make_url("/head")) as r:
+                assert r.status == 200
+                assert r.headers.get("Content-Length") == "4321"
+
+            async with session.post(
+                server.make_url("/enc"),
+                data=b"opaque-bytes",
+                headers={"Content-Encoding": "x-custom"},
+            ) as r:
+                assert await r.json() == {"ce": "x-custom", "body": "opaque-bytes"}
+
+        async with aiohttp.ClientSession(auto_decompress=False) as session:
+            seen_headers.clear()
+            async with session.get(
+                server.make_url("/inspect"),
+                skip_auto_headers=("Accept-Encoding", "User-Agent"),
+            ) as r:
+                assert r.status == 200
+            assert "Accept-Encoding" not in seen_headers[0]
+            assert "User-Agent" not in seen_headers[0]
+
+
+@pytest.mark.asyncio
+async def test_json_shorthand_with_custom_content_type_header(aresponses):
+    aresponses.add(
+        "foo.com",
+        "/problem",
+        "get",
+        {"title": "bad"},
+        status=400,
+        headers={"Content-Type": "application/problem+json"},
+    )
+    aresponses.add(
+        "foo.com",
+        "/vnd",
+        "get",
+        [1, 2],
+        status=200,
+        headers=iter([("content-type", "application/vnd.api+json"), ("X-Iter", "1")]),
+    )
+
+    async with aiohttp.ClientSession() as session:
+        async with session.get("http://foo.com/problem") as r:
+            assert r.status == 400
+            assert r.headers["Content-Type"] == "application/problem+json"
+            assert await r.json(content_type=None) == {"title": "bad"}
+
+        async with session.get("http://foo.com/vnd") as r:
+            assert r.status == 200
+            assert r.headers["Content-Type"] == "application/vnd.api+json"
+            assert r.headers["X-Iter"] == "1"
+            assert await r.json(content_type=None) == [1, 2]
+
+    aresponses.assert_plan_strictly_followed()
+
+
+@pytest.mark.asyncio
+async def test_client_max_size_and_streaming_handler_midstream_error():
+    async with aresponses_mod.ResponsesMockServer(client_max_size=10) as arsps:
+        arsps.add("foo.com", "/ok", "post", "ok")
+        arsps.add(
+            "foo.com",
+            "/reads",
+            "post",
+            lambda req: req.read(),
+        )
+        arsps.add("foo.com", "/bp", "post", "ok", body_pattern="hello")
+
+        async with aiohttp.ClientSession() as session:
+            async with session.post("http://foo.com/ok", data=b"x" * 100) as r:
+                assert r.status == 200
+                assert await r.text() == "ok"
+
+            with pytest.raises(UnmatchedRequestError, match="no route matched"):
+                await session.post("http://foo.com/unmatched", data=b"x" * 100)
+
+            async with session.post("http://foo.com/reads", data=b"x" * 100) as r:
+                assert r.status == 413
+
+            async with session.post("http://foo.com/bp", data=b"x" * 100) as r:
+                assert r.status == 413
+
+        assert len(arsps.history) == 4
+
+    async with aresponses_mod.ResponsesMockServer() as arsps:
+
+        async def broken_stream(request):
+            resp = web.StreamResponse()
+            await resp.prepare(request)
+            await resp.write(b"partial ")
+            raise RuntimeError("mid-stream boom")
+
+        arsps.add("foo.com", "/stream", "get", broken_stream)
+
+        async with aiohttp.ClientSession() as session:
+            async with session.get("http://foo.com/stream") as r:
+                assert r.status == 200
+                with pytest.raises(aiohttp.ClientError, match=r".+"):
+                    await r.read()
+
+        assert arsps._client_errors == {}
+
+
+@pytest.mark.asyncio
+async def test_expect_100_continue(aresponses):
+    async def echo(request):
+        return web.Response(text=await request.text())
+
+    app = web.Application()
+    app.router.add_post("/echo", echo)
+
+    aresponses.add("foo.com", "/mock", "post", lambda req: req.text())
+
+    async with AiohttpTestServer(app) as server:
+        aresponses.add_local_passthrough(repeat=1)
+        async with aiohttp.ClientSession(
+            timeout=aiohttp.ClientTimeout(total=2)
+        ) as session:
+            async with session.post(
+                "http://foo.com/mock", data=b"hello 100", expect100=True
+            ) as r:
+                assert r.status == 200
+                assert await r.text() == "hello 100"
+
+            async with session.post(
+                server.make_url("/echo"), data=b"passthrough 100", expect100=True
+            ) as r:
+                assert r.status == 200
+                assert await r.text() == "passthrough 100"
+
+            async with session.post(
+                "http://foo.com/bad-expect",
+                data=b"x",
+                headers={"Expect": "unknown-expectation"},
+            ) as r:
+                assert r.status == 417
+
+    aresponses.assert_plan_strictly_followed()
+
+
+@pytest.mark.asyncio
+async def test_nested_reentered_and_out_of_order_servers():
+    orig_resolve = aiohttp.TCPConnector._resolve_host
+    orig_is_ssl = aiohttp.ClientRequest.is_ssl
+    orig_init = aiohttp.ClientRequest.__init__
+    orig_start = aiohttp.ClientResponse.start
+    orig_request = aiohttp.ClientSession._request
+
+    async def ping(request):
+        return web.Response(text="pong")
+
+    app = web.Application()
+    app.router.add_get("/ping", ping)
+
+    # nested servers preserve https scheme and passthrough
+    async with AiohttpTestServer(app) as server:
+        async with aresponses_mod.ResponsesMockServer() as outer:
+            outer.add("outer.com", "/", "get", "outer-ok")
+            async with aresponses_mod.ResponsesMockServer() as inner:
+                inner.add("inner.com", "/", "get", lambda req: req.scheme)
+                inner.add_local_passthrough(repeat=1)
+                async with aiohttp.ClientSession() as session:
+                    async with session.get("https://inner.com/") as r:
+                        assert await r.text() == "https"
+                    async with session.get(server.make_url("/ping")) as r:
+                        assert await r.text() == "pong"
+                inner.assert_plan_strictly_followed()
+
+            async with aiohttp.ClientSession() as session:
+                async with session.get("https://outer.com/") as r:
+                    assert await r.text() == "outer-ok"
+            outer.assert_plan_strictly_followed()
+
+    # re-entering the same server is rejected both nested and sequentially
+    reused = aresponses_mod.ResponsesMockServer()
+    async with reused:
+        with pytest.raises(RuntimeError, match="more than once"):
+            await reused.__aenter__()
+    with pytest.raises(RuntimeError, match="more than once"):
+        async with reused:
+            pass
+
+    # out-of-order exit restores original aiohttp methods cleanly
+    s1 = aresponses_mod.ResponsesMockServer()
+    s2 = aresponses_mod.ResponsesMockServer()
+    await s1.__aenter__()
+    await s2.__aenter__()
+    await s1.__aexit__(None, None, None)
+    await s2.__aexit__(None, None, None)
+
+    assert aiohttp.TCPConnector._resolve_host is orig_resolve
+    assert aiohttp.ClientRequest.is_ssl is orig_is_ssl
+    assert aiohttp.ClientRequest.__init__ is orig_init
+    assert aiohttp.ClientResponse.start is orig_start
+    assert aiohttp.ClientSession._request is orig_request

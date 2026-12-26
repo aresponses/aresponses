@@ -77,5 +77,6 @@ jobs:
         enable-cache: false
     - run: echo "UV_PYTHON=$pythonLocation" >> $GITHUB_ENV
     - run: uv sync --locked
-    - run: uv pip install 'aiohttp==3.9.*' 'pytest-asyncio==0.23.*' 'pytest-aiohttp==1.0.5'
+    - run: uv pip install --python .venv 'aiohttp==3.9.*' 'pytest-asyncio==0.23.*' 'pytest-aiohttp==1.0.5'
+    - run: uv run --no-sync -- python -c "import aiohttp, pytest_asyncio; assert aiohttp.__version__.startswith('3.9.'), aiohttp.__version__; assert pytest_asyncio.__version__.startswith('0.23.'), pytest_asyncio.__version__"
     - run: uv run --no-sync -- pytest
