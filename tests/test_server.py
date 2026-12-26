@@ -11,6 +11,7 @@ import pytest_socket
 from aiohttp import ServerDisconnectedError, web
 from aiohttp.test_utils import TestServer as AiohttpTestServer
 from multidict import CIMultiDict
+from yarl import URL
 
 import aresponses as aresponses_mod
 
@@ -1155,3 +1156,33 @@ async def test_runner_debug_defaults_false():
         assert arsps.runner._kwargs["debug"] is False
         assert arsps.runner.server is not None
         assert arsps.runner.server._kwargs["debug"] is False
+
+
+@pytest.mark.asyncio
+async def test_question_mark_in_path_matches_a_querystring_route(aresponses):
+    # some clients put the query in the path, which aiohttp sends as %3F
+    aresponses.add("foo.com", "/prices?days=1", "get", "hi")
+    url = URL.build(scheme="http", host="foo.com", path="/prices?days=1")
+    async with aiohttp.ClientSession() as session, session.get(url) as response:
+        assert str(response.url).endswith("/prices%3Fdays=1")
+        assert await response.text() == "hi"
+
+
+@pytest.mark.asyncio
+async def test_suites_can_unpack_and_rewrite_routes(aresponses):
+    # test suites read `_responses` as (route, response) pairs and write pairs back
+    aresponses.add("foo.com", "/drop", "get", "dropped")
+    aresponses.add("foo.com", "/keep", "get", "kept", status=201, headers={"X-A": "1"})
+    aresponses._responses[:] = [
+        (route, response)
+        for route, response in aresponses._responses
+        if route.path_pattern != "/drop"
+    ]
+    async with aiohttp.ClientSession() as session:
+        async with session.get("http://foo.com/keep") as response:
+            assert (response.status, response.headers["X-A"]) == (201, "1")
+            assert await response.text() == "kept"
+        with pytest.raises(
+            UnmatchedRequestError, match=r"no route matched GET foo\.com/drop"
+        ):
+            await session.get("http://foo.com/drop")
