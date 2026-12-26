@@ -137,6 +137,14 @@ class _Mock:
         return self.repeat <= 0
 
 
+class _Raise(Exception):
+    """Carries a mock's exception past aiohttp, which would wrap `OSError`s and
+    retry disconnects; the request wrapper raises the original."""
+
+    def __init__(self, exception: BaseException | type[BaseException]):
+        self.exception = exception
+
+
 class _Call(NamedTuple):
     loop: asyncio.AbstractEventLoop
     url: URL
@@ -336,6 +344,8 @@ class aioresponses:
             kwargs["headers"] = headers  # recorded copies above don't see this
             try:
                 response = await original(session, method, str_or_url, *args, **kwargs)
+            except _Raise as e:
+                raise e.exception from None
             finally:
                 del self._calls[call_id]
             self._responses.append(response)
@@ -371,9 +381,14 @@ class aioresponses:
                 kwargs.get("data"), "__aiter__"
             ):  # streamed: hand over the bytes
                 kwargs = {**kwargs, "data": body}
-            result = await _call_on(call.loop, mock.callback, url, **kwargs) or result
+            try:
+                result = (
+                    await _call_on(call.loop, mock.callback, url, **kwargs) or result
+                )
+            except Exception as e:  # noqa: BLE001 - raised where the request was made
+                return self._server._client_error_response(_Raise(e))
         if mock.exception is not None:
-            return self._server._client_error_response(mock.exception)
+            return self._server._client_error_response(_Raise(mock.exception))
         return result.render()
 
     def _take(self, method: str, url: URL) -> _Mock | None:

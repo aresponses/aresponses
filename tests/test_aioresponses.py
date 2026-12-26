@@ -114,6 +114,28 @@ async def test_exception_and_timeout():
 
 
 @pytest.mark.asyncio
+async def test_exceptions_are_raised_as_given():
+    with aioresponses() as m:
+        m.get("http://api.test/", body="warm")  # leaves a pooled connection
+        m.get("http://api.test/", exception=aiohttp.ServerDisconnectedError())
+        m.get("http://api.test/", exception=OSError("down"))
+        m.get("http://api.test/", callback=lambda url, **kw: 1 / 0)
+        m.get("http://api.test/", body="after")
+        async with aiohttp.ClientSession() as s:
+            await (await s.get("http://api.test/")).read()
+            # aiohttp would silently retry this on the pooled connection, using
+            # up the next mock
+            with pytest.raises(aiohttp.ServerDisconnectedError, match="disconnected"):
+                await s.get("http://api.test/")
+            with pytest.raises(OSError, match="down") as raised:  # not ClientOSError
+                await s.get("http://api.test/")
+            assert type(raised.value) is OSError
+            with pytest.raises(ZeroDivisionError, match="division by zero"):
+                await s.get("http://api.test/")
+            assert await (await s.get("http://api.test/")).text() == "after"
+
+
+@pytest.mark.asyncio
 async def test_redirect_and_raise_for_status_are_real():
     with aioresponses() as m:
         m.get("http://api.test/old", status=302, headers={"Location": "/new"})
