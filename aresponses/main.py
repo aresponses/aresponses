@@ -310,7 +310,7 @@ def _raise_if_exception(value: Any) -> None:
         raise value()
 
 
-def _clone_response(response: ResponseSpec) -> ResponseSpec:
+def _clone_response(response: Any) -> Any:
     if isinstance(response, StreamResponse):
         if isinstance(response, BaseException):
             cls = type(response)
@@ -384,12 +384,16 @@ class Route:
         self.calls = 0
 
     def _matches_metadata(self, request: BaseRequest) -> bool:
-        path_to_match = request.path_qs if self.match_querystring else request.path
-
         if not _text_matches_pattern(self.host_pattern, request.host.lower()):
             return False
 
-        if not _text_matches_pattern(self.path_pattern, path_to_match):
+        if not self.match_querystring:
+            paths: tuple[str, ...] = (request.path,)
+        elif request.query_string:
+            paths = (request.path_qs,)
+        else:  # a client that puts "?" in the path sends it as %3F; 3.0 matched that
+            paths = (request.path_qs, request.path)
+        if not any(_text_matches_pattern(self.path_pattern, p) for p in paths):
             return False
 
         if not _text_matches_pattern(self.method_pattern, request.method.lower()):
@@ -462,11 +466,12 @@ class Route:
 
 
 @dataclass
-class _RouteEntry:
-    route: Route
+class _Shaped:
+    """A response spec with the `status`/`headers` given to `add()`."""
+
     response: ResponseSpec
-    status: int | None = None
-    headers: LooseHeaders | None = None
+    status: int | None
+    headers: LooseHeaders | None
 
 
 class RoutingLog(NamedTuple):
@@ -501,7 +506,8 @@ class ResponsesMockServer(BaseTestServer):
     ) -> None:
         self._strict = strict
         self._client_max_size = client_max_size
-        self._responses: list[_RouteEntry] = []
+        # (route, response) pairs, as in 3.0: test suites unpack and rewrite this list
+        self._responses: list[tuple[Route, ResponseSpec | _Shaped]] = []
         self._unmatched_requests: list[BaseRequest] = []
         self._first_unordered_route: Route | None = None
         self._history: list[RoutingLog] = []
@@ -593,17 +599,12 @@ class ResponsesMockServer(BaseTestServer):
         route = response = None
         error: Exception | None = None
         try:
-            entry, body_mismatch = await self._find_route(request)
-            if entry is None:
+            found, body_mismatch = await self._find_route(request)
+            if found is None:
                 error = await self._unmatched_error(request, show_body=body_mismatch)
             else:
-                route = entry.route
-                response = await self._prepare_response(
-                    request,
-                    entry.response,
-                    status=entry.status,
-                    headers=entry.headers,
-                )
+                route, spec = found
+                response = await self._prepare_response(request, spec)
         except web.HTTPException as http_exc:
             response = http_exc
         except Exception as e:  # noqa: BLE001 - re-raised in the client
@@ -627,12 +628,12 @@ class ResponsesMockServer(BaseTestServer):
     async def _unmatched_error(
         self, request: BaseRequest, *, show_body: bool = False
     ) -> UnmatchedRequestError:
-        routes = "\n".join(f"  {e.route}" for e in self._responses) or "  (none)"
+        routes = "\n".join(f"  {r}" for r, _ in self._responses) or "  (none)"
         message = (
             f"aresponses: no route matched {_describe(request)}\n"
             f"Remaining routes:\n{routes}"
         )
-        remaining_routes = {e.route for e in self._responses}
+        remaining_routes = {r for r, _ in self._responses}
         exhausted = list(
             dict.fromkeys(
                 log.route
@@ -719,9 +720,10 @@ class ResponsesMockServer(BaseTestServer):
                 repeat=repeat,
             )
 
-        self._responses.append(
-            _RouteEntry(route=route, response=response, status=status, headers=headers)
-        )
+        spec: ResponseSpec | _Shaped = response
+        if status is not None or headers is not None:
+            spec = _Shaped(response, status, headers)
+        self._responses.append((route, spec))
         return route
 
     def add_local_passthrough(self, repeat: float = INFINITY) -> Route:
@@ -731,7 +733,7 @@ class ResponsesMockServer(BaseTestServer):
 
     async def _find_route(
         self, request: BaseRequest
-    ) -> tuple[_RouteEntry | None, bool]:
+    ) -> tuple[tuple[Route, ResponseSpec | _Shaped] | None, bool]:
         body_text: str | None = None
         body_mismatch = False
 
@@ -742,14 +744,15 @@ class ResponsesMockServer(BaseTestServer):
             return body_text
 
         for entry in list(self._responses):
-            if type(entry.route).matches is Route.matches:
-                matched, route_body_mismatch = await entry.route._matches_with_body(
+            route, response = entry
+            if type(route).matches is Route.matches:
+                matched, route_body_mismatch = await route._matches_with_body(
                     request, get_body_text
                 )
                 if route_body_mismatch:
                     body_mismatch = True
             else:
-                matched = await entry.route.matches(request)
+                matched = await route.matches(request)
 
             if not matched:
                 continue
@@ -760,26 +763,17 @@ class ResponsesMockServer(BaseTestServer):
                 continue
 
             if self._first_unordered_route is None and any(
-                earlier.route.repeat != self.INFINITY for earlier in self._responses[:i]
+                r.repeat != self.INFINITY for r, _ in self._responses[:i]
             ):
-                self._first_unordered_route = entry.route
+                self._first_unordered_route = route
 
-            entry.route.repeat -= 1
-            entry.route.calls += 1
+            route.repeat -= 1
+            route.calls += 1
 
-            response_to_use = _clone_response(entry.response)
-            if entry.route.repeat <= 0:
+            if route.repeat <= 0:
                 del self._responses[i]
 
-            return (
-                _RouteEntry(
-                    route=entry.route,
-                    response=response_to_use,
-                    status=entry.status,
-                    headers=entry.headers,
-                ),
-                False,
-            )
+            return (route, _clone_response(response)), False
 
         self._unmatched_requests.append(request)
         return None, body_mismatch
@@ -787,12 +781,16 @@ class ResponsesMockServer(BaseTestServer):
     async def _prepare_response(
         self,
         request: BaseRequest,
-        response: ResponseSpec,
-        *,
-        status: int | None = None,
-        headers: LooseHeaders | None = None,
+        response: ResponseSpec | _Shaped,
     ) -> StreamResponse:
         """Prepare response, depends on type."""
+        status = headers = None
+        if isinstance(response, _Shaped):
+            response, status, headers = (
+                response.response,
+                response.status,
+                response.headers,
+            )
         _raise_if_exception(response)
 
         if isinstance(response, type) and issubclass(response, web.HTTPException):
@@ -932,12 +930,9 @@ class ResponsesMockServer(BaseTestServer):
         once, or always with `ignore_infinite_repeats=True`.
         """
         unused = [
-            entry.route
-            for entry in self._responses
-            if not (
-                entry.route.repeat == self.INFINITY
-                and (ignore_infinite_repeats or entry.route.calls)
-            )
+            r
+            for r, _ in self._responses
+            if not (r.repeat == self.INFINITY and (ignore_infinite_repeats or r.calls))
         ]
         if unused:
             if len(unused) == 1:
