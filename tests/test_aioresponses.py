@@ -7,6 +7,8 @@ changes, so each file is downloaded once and kept in the pytest cache.
 
 import ast
 import asyncio
+import io
+import json
 import re
 import socket
 import threading
@@ -218,6 +220,23 @@ async def test_assertions_see_the_call_arguments():
             m.assert_any_call("https://api.test/other")
         with pytest.raises(AssertionError, match=r"called once\. Called 2 times"):
             m.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_callback_can_read_an_uploaded_file(tmp_path):
+    received = []
+    with aioresponses() as m:
+        m.post(
+            "http://api.test/",
+            callback=lambda url, data, **kw: received.append(json.loads(data.read())),
+            repeat=2,
+        )
+        (tmp_path / "f.json").write_text('{"from": "file"}')
+        async with aiohttp.ClientSession() as s:
+            await s.post("http://api.test/", data=io.BytesIO(b'{"from": "bytesio"}'))
+            with (tmp_path / "f.json").open("rb") as f:
+                await s.post("http://api.test/", data=f)
+    assert received == [{"from": "bytesio"}, {"from": "file"}]
 
 
 @pytest.mark.asyncio

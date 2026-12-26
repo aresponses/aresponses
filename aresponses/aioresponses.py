@@ -24,6 +24,7 @@ import asyncio
 import contextlib
 import copy
 import inspect
+import io
 import itertools
 import json
 import threading
@@ -389,10 +390,12 @@ class aioresponses:
         result = mock.result
         if mock.callback is not None:
             kwargs = call.kwargs
-            if hasattr(
-                kwargs.get("data"), "__aiter__"
-            ):  # streamed: hand over the bytes
+            data = kwargs.get("data")
+            # sending used these up: hand over what was sent
+            if hasattr(data, "__aiter__"):
                 kwargs = {**kwargs, "data": body}
+            elif hasattr(data, "read"):  # a file, now at its end
+                kwargs = {**kwargs, "data": io.BytesIO(body)}
             try:
                 result = (
                     await _call_on(call.loop, mock.callback, url, **kwargs) or result
