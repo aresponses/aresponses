@@ -190,6 +190,15 @@ def test_adding_mocks_leaves_uuid4_alone(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_proxied_request_matches():
+    with aioresponses() as m:
+        m.get("https://api.test/x?a=%2F", body="ok")
+        async with aiohttp.ClientSession() as s:
+            r = await s.get("https://api.test/x?a=%2F", proxy="http://proxy.test:3128")
+            assert await r.text() == "ok"
+
+
+@pytest.mark.asyncio
 async def test_redirect_and_raise_for_status_are_real():
     with aioresponses() as m:
         m.get("http://api.test/old", status=302, headers={"Location": "/new"})
