@@ -6,7 +6,7 @@ import logging
 import math
 import re
 import socket
-from collections.abc import AsyncIterator, Callable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from copy import copy, deepcopy
 from dataclasses import dataclass
 from typing import Any, NamedTuple, Self
@@ -55,6 +55,10 @@ _HOP_BY_HOP_HEADERS = frozenset(
     }
 )
 
+# aiohttp's local Server auto-decompresses incoming requests, so drop Content-Encoding
+# when forwarding the decoded body upstream
+_PASSTHROUGH_REQUEST_STRIP_HEADERS = _HOP_BY_HOP_HEADERS | {"content-encoding"}
+
 # longest part of a request body shown in an error
 _MAX_BODY_SHOWN = 200
 
@@ -83,13 +87,23 @@ def _host_family(host: str) -> socket.AddressFamily:
     return socket.AF_INET6 if addr.version == 6 else socket.AF_INET
 
 
+def _is_stream_response_spec(value: Any) -> bool:
+    return isinstance(value, StreamResponse) or (
+        isinstance(value, type) and issubclass(value, StreamResponse)
+    )
+
+
 def _is_exception_spec(value: Any) -> bool:
+    if _is_stream_response_spec(value):
+        return False
     return isinstance(value, Exception) or (
         isinstance(value, type) and issubclass(value, Exception)
     )
 
 
 def _raise_if_exception(value: Any) -> None:
+    if _is_stream_response_spec(value):
+        return
     if isinstance(value, Exception):
         raise value
     if isinstance(value, type) and issubclass(value, Exception):
@@ -98,7 +112,14 @@ def _raise_if_exception(value: Any) -> None:
 
 def _clone_response(response: ResponseSpec) -> ResponseSpec:
     if isinstance(response, StreamResponse):
-        cloned = copy(response)
+        if isinstance(response, BaseException):
+            cls = type(response)
+            cloned_exc = cls.__new__(cls)
+            cloned_exc.__dict__.update(response.__dict__)
+            cloned_exc.args = response.args
+            cloned: StreamResponse = cloned_exc
+        else:
+            cloned = copy(response)
         cloned._headers = CIMultiDict(response._headers)
         cloned._state = response._state.copy()
         if "_cookies" in response.__dict__:
@@ -138,7 +159,7 @@ class Route:
         match_querystring: bool | None = None,
         repeat: float = 1,
         headers_pattern: Mapping[str, Pattern] | None = None,
-        match_fn: Callable[[BaseRequest], bool] | None = None,
+        match_fn: Callable[[BaseRequest], bool | Awaitable[bool]] | None = None,
     ) -> None:
         if repeat <= 0 or math.isnan(repeat):
             raise ValueError(f"repeat must be > 0, got {repeat!r}")
@@ -162,7 +183,7 @@ class Route:
         self.repeat = repeat
         self.calls = 0
 
-    def _matches_except_body(self, request: BaseRequest) -> bool:
+    def _matches_metadata(self, request: BaseRequest) -> bool:
         path_to_match = request.path_qs if self.match_querystring else request.path
 
         if not _text_matches_pattern(self.host_pattern, request.host.lower()):
@@ -180,23 +201,38 @@ class Route:
                 if not any(_text_matches_pattern(pattern, v) for v in values):
                     return False
 
-        return self.match_fn is None or bool(self.match_fn(request))
+        return True
 
-    def _matches_sync(
-        self, request: BaseRequest, get_body_text: Callable[[], str]
-    ) -> bool:
-        if not self._matches_except_body(request):
+    async def _matches_except_body(self, request: BaseRequest) -> bool:
+        if not self._matches_metadata(request):
             return False
 
-        return self.body_pattern == ANY or _text_matches_pattern(
-            self.body_pattern, get_body_text()
-        )
+        if self.match_fn is None:
+            return True
+
+        result = self.match_fn(request)
+        if inspect.isawaitable(result):
+            result = await result
+        return bool(result)
+
+    async def _matches_with_body(
+        self, request: BaseRequest, get_body_text: Callable[[], Awaitable[str]]
+    ) -> tuple[bool, bool]:
+        if not await self._matches_except_body(request):
+            return False, False
+
+        if self.body_pattern is ANY:
+            return True, False
+
+        if _text_matches_pattern(self.body_pattern, await get_body_text()):
+            return True, False
+        return False, True
 
     async def matches(self, request: BaseRequest) -> bool:
-        if not self._matches_except_body(request):
+        if not await self._matches_except_body(request):
             return False
 
-        return self.body_pattern == ANY or _text_matches_pattern(
+        return self.body_pattern is ANY or _text_matches_pattern(
             self.body_pattern, _decode(request, await request.read())
         )
 
@@ -256,9 +292,15 @@ class ResponsesMockServer(BaseTestServer):
     LOCALHOST = re.compile(r"^(127(\.\d{1,3}){3}|localhost|\[::1\])(:\d+)?$")
 
     def __init__(
-        self, *, host: str = "127.0.0.1", strict: bool = False, **kwargs: Any
+        self,
+        *,
+        host: str = "127.0.0.1",
+        strict: bool = False,
+        client_max_size: int = 0,
+        **kwargs: Any,
     ) -> None:
         self._strict = strict
+        self._client_max_size = client_max_size
         self._responses: list[_RouteEntry] = []
         self._unmatched_requests: list[BaseRequest] = []
         self._first_unordered_route: Route | None = None
@@ -277,9 +319,44 @@ class ResponsesMockServer(BaseTestServer):
         self._history.clear()
         self._client_errors.clear()
 
-    async def _make_runner(self, debug: bool = False, **kwargs: Any) -> ServerRunner:
-        srv = Server(self._handler, loop=self._loop, debug=debug, **kwargs)
-        return ServerRunner(srv, debug=debug, **kwargs)
+    def _make_request(
+        self,
+        message: Any,
+        payload: Any,
+        protocol: Any,
+        writer: Any,
+        task: Any,
+    ) -> BaseRequest:
+        loop = self._loop or asyncio.get_running_loop()
+        return BaseRequest(
+            message,
+            payload,
+            protocol,
+            writer,
+            task,
+            loop,
+            client_max_size=self._client_max_size,
+        )
+
+    async def _make_runner(
+        self,
+        debug: bool = False,
+        *,
+        access_log: Any = None,
+        shutdown_timeout: float = 1.0,
+        **kwargs: Any,
+    ) -> ServerRunner:
+        srv = Server(
+            self._handler,
+            loop=self._loop,
+            debug=debug,
+            access_log=access_log,
+            request_factory=self._make_request,
+            **kwargs,
+        )
+        return ServerRunner(
+            srv, debug=debug, shutdown_timeout=shutdown_timeout, **kwargs
+        )
 
     async def _handler(self, request: BaseRequest) -> StreamResponse:
         if _SSL_HEADER in request.headers:
@@ -291,17 +368,20 @@ class ResponsesMockServer(BaseTestServer):
         route = response = None
         error: Exception | None = None
         try:
-            entry = await self._find_route(request)
+            entry, body_mismatch = await self._find_route(request)
             if entry is None:
-                error = await self._unmatched_error(request)
+                error = await self._unmatched_error(request, show_body=body_mismatch)
             else:
                 route = entry.route
-                response = await self._prepare_response(
-                    request,
-                    entry.response,
-                    status=entry.status,
-                    headers=entry.headers,
-                )
+                try:
+                    response = await self._prepare_response(
+                        request,
+                        entry.response,
+                        status=entry.status,
+                        headers=entry.headers,
+                    )
+                except web.HTTPException as http_exc:
+                    response = http_exc
         except Exception as e:  # noqa: BLE001 - re-raised in the client
             # a bug in the mock (or simulated failure): raise it in the test
             logger.warning("aresponses: mock handler raised %r", e)
@@ -313,15 +393,30 @@ class ResponsesMockServer(BaseTestServer):
         if error is not None:
             return self._client_error_response(error)
         assert response is not None
+        if isinstance(response, web.HTTPException):
+            raise response
         return response
 
-    async def _unmatched_error(self, request: BaseRequest) -> UnmatchedRequestError:
+    async def _unmatched_error(
+        self, request: BaseRequest, *, show_body: bool = False
+    ) -> UnmatchedRequestError:
         routes = "\n".join(f"  {e.route}" for e in self._responses) or "  (none)"
         message = (
             f"aresponses: no route matched {_describe(request)}\n"
             f"Remaining routes:\n{routes}"
         )
-        if any(e.route._matches_except_body(request) for e in self._responses):
+        remaining_routes = {e.route for e in self._responses}
+        exhausted = list(
+            dict.fromkeys(
+                log.route
+                for log in self._history
+                if log.route is not None and log.route not in remaining_routes
+            )
+        )
+        if exhausted:
+            exhausted_str = "\n".join(f"  {r} (used {r.calls}x)" for r in exhausted)
+            message += f"\nExhausted routes:\n{exhausted_str}"
+        if show_body:
             body = await request.read()
             message += f"\nReceived body: {_decode(request, body[:_MAX_BODY_SHOWN])!r}"
             if len(body) > _MAX_BODY_SHOWN:
@@ -350,7 +445,7 @@ class ResponsesMockServer(BaseTestServer):
         body_pattern: Pattern = ANY,
         headers_pattern: Mapping[str, Pattern] | None = None,
         match_querystring: bool | None = None,
-        match_fn: Callable[[BaseRequest], bool] | None = None,
+        match_fn: Callable[[BaseRequest], bool | Awaitable[bool]] | None = None,
         repeat: float = 1,
         status: int | None = None,
         headers: LooseHeaders | None = None,
@@ -371,13 +466,14 @@ class ResponsesMockServer(BaseTestServer):
         :param headers_pattern: mapping of header name to exact string or regex
         :param match_querystring: whether `path_pattern` should include the querystring;
             auto-enabled when a string `path_pattern` contains `?`
-        :param match_fn: predicate taking the request and returning whether it matches
+        :param match_fn: predicate (sync or async) taking the request and returning
+            whether it matches
         :param repeat: number of times the route may be used. `math.inf` for unlimited
         :param status: HTTP status code for shorthand (`str`/`bytes`/`dict`/`list`) responses
         :param headers: HTTP headers for shorthand (`str`/`bytes`/`dict`/`list`) responses
         """
         if (status is not None or headers is not None) and (
-            isinstance(response, StreamResponse) or _is_exception_spec(response)
+            _is_stream_response_spec(response) or _is_exception_spec(response)
         ):
             raise TypeError(
                 "aresponses: status/headers cannot be combined with "
@@ -406,23 +502,25 @@ class ResponsesMockServer(BaseTestServer):
             host_pattern=self.LOCALHOST, repeat=repeat, response=self.passthrough
         )
 
-    async def _find_route(self, request: BaseRequest) -> _RouteEntry | None:
-        body_bytes: bytes | None = None
-        if any(e.route.body_pattern != ANY for e in self._responses):
-            body_bytes = await request.read()
-
+    async def _find_route(
+        self, request: BaseRequest
+    ) -> tuple[_RouteEntry | None, bool]:
         body_text: str | None = None
+        body_mismatch = False
 
-        def get_body_text() -> str:
+        async def get_body_text() -> str:
             nonlocal body_text
             if body_text is None:
-                assert body_bytes is not None
-                body_text = _decode(request, body_bytes)
+                body_text = _decode(request, await request.read())
             return body_text
 
         for entry in list(self._responses):
             if type(entry.route).matches is Route.matches:
-                matched = entry.route._matches_sync(request, get_body_text)
+                matched, route_body_mismatch = await entry.route._matches_with_body(
+                    request, get_body_text
+                )
+                if route_body_mismatch:
+                    body_mismatch = True
             else:
                 matched = await entry.route.matches(request)
 
@@ -442,21 +540,22 @@ class ResponsesMockServer(BaseTestServer):
             entry.route.repeat -= 1
             entry.route.calls += 1
 
-            response_to_use = entry.response
+            response_to_use = _clone_response(entry.response)
             if entry.route.repeat <= 0:
                 del self._responses[i]
-            else:
-                entry.response = _clone_response(entry.response)
 
-            return _RouteEntry(
-                route=entry.route,
-                response=response_to_use,
-                status=entry.status,
-                headers=entry.headers,
+            return (
+                _RouteEntry(
+                    route=entry.route,
+                    response=response_to_use,
+                    status=entry.status,
+                    headers=entry.headers,
+                ),
+                False,
             )
 
         self._unmatched_requests.append(request)
-        return None
+        return None, body_mismatch
 
     async def _prepare_response(
         self,
@@ -469,7 +568,10 @@ class ResponsesMockServer(BaseTestServer):
         """Prepare response, depends on type."""
         _raise_if_exception(response)
 
-        result = response(request) if callable(response) else response
+        if isinstance(response, type) and issubclass(response, web.HTTPException):
+            result: Any = response()
+        else:
+            result = response(request) if callable(response) else response
         if inspect.isawaitable(result):
             result = await result
 
@@ -515,7 +617,7 @@ class ResponsesMockServer(BaseTestServer):
         request_headers = CIMultiDict(
             (k, v)
             for k, v in request.headers.items()
-            if k.lower() not in _HOP_BY_HOP_HEADERS
+            if k.lower() not in _PASSTHROUGH_REQUEST_STRIP_HEADERS
         )
         session = self._get_passthrough_session()
         async with session.request(
@@ -660,11 +762,13 @@ class ResponsesMockServer(BaseTestServer):
         ClientResponse.start = self._old_start
         ClientSession._request = self._old_request
 
-        if self._passthrough_session is not None:
-            await self._passthrough_session.close()
-            self._passthrough_session = None
-
-        await self.close()
+        try:
+            if self._passthrough_session is not None:
+                session = self._passthrough_session
+                self._passthrough_session = None
+                await session.close()
+        finally:
+            await self.close()
 
         if self._strict and exc_type is None:
             self.assert_plan_strictly_followed()
@@ -676,13 +780,26 @@ class ResponsesMockServer(BaseTestServer):
         A `repeat=math.inf` route counts as used once it has been called at least
         once, or always with `ignore_infinite_repeats=True`.
         """
-        for entry in self._responses:
-            route = entry.route
-            if route.repeat == self.INFINITY and (
-                ignore_infinite_repeats or route.calls
-            ):
-                continue
-            raise UnusedRouteError(f"Unused Route: {route}")
+        unused = [
+            entry.route
+            for entry in self._responses
+            if not (
+                entry.route.repeat == self.INFINITY
+                and (ignore_infinite_repeats or entry.route.calls)
+            )
+        ]
+        if unused:
+            if len(unused) == 1:
+                msg = f"Unused Route: {unused[0]}"
+            else:
+                routes = "\n".join(f"  {r}" for r in unused)
+                msg = f"Unused Routes ({len(unused)}):\n{routes}"
+            if self._unmatched_requests:
+                unmatched = "\n".join(
+                    f"  {_describe(r)}" for r in self._unmatched_requests
+                )
+                msg += f"\nUnmatched request(s) also received:\n{unmatched}"
+            raise UnusedRouteError(msg)
 
     def assert_called_in_order(self) -> None:
         if self._first_unordered_route is not None:
