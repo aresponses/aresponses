@@ -66,11 +66,12 @@ def test_failed_start_leaves_no_thread(monkeypatch):
 
 
 def test_stop_twice():
+    original = aiohttp.ClientSession._request
     m = aioresponses()
     m.start()
     m.stop()
     m.stop()
-    assert aiohttp.ClientSession._request is m._original_request
+    assert aiohttp.ClientSession._request is original
 
 
 @pytest.mark.asyncio

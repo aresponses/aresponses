@@ -11,6 +11,7 @@ import pytest_socket
 from aiohttp import ServerDisconnectedError, web
 from aiohttp.test_utils import TestServer as AiohttpTestServer
 from multidict import CIMultiDict
+from yarl import URL
 
 import aresponses as aresponses_mod
 
@@ -1632,7 +1633,7 @@ async def test_expect_100_continue(aresponses):
 
 @pytest.mark.asyncio
 async def test_nested_reentered_and_out_of_order_servers():
-    orig_resolve = aiohttp.TCPConnector._resolve_host
+    orig_connect = aiohttp.TCPConnector._create_connection
     orig_is_ssl = aiohttp.ClientRequest.is_ssl
     orig_init = aiohttp.ClientRequest.__init__
     orig_start = aiohttp.ClientResponse.start
@@ -1680,8 +1681,38 @@ async def test_nested_reentered_and_out_of_order_servers():
     await s1.__aexit__(None, None, None)
     await s2.__aexit__(None, None, None)
 
-    assert aiohttp.TCPConnector._resolve_host is orig_resolve
+    assert aiohttp.TCPConnector._create_connection is orig_connect
     assert aiohttp.ClientRequest.is_ssl is orig_is_ssl
     assert aiohttp.ClientRequest.__init__ is orig_init
     assert aiohttp.ClientResponse.start is orig_start
     assert aiohttp.ClientSession._request is orig_request
+
+
+@pytest.mark.asyncio
+async def test_question_mark_in_path_matches_a_querystring_route(aresponses):
+    # some clients put the query in the path, which aiohttp sends as %3F
+    aresponses.add("foo.com", "/prices?days=1", "get", "hi")
+    url = URL.build(scheme="http", host="foo.com", path="/prices?days=1")
+    async with aiohttp.ClientSession() as session, session.get(url) as response:
+        assert str(response.url).endswith("/prices%3Fdays=1")
+        assert await response.text() == "hi"
+
+
+@pytest.mark.asyncio
+async def test_suites_can_unpack_and_rewrite_routes(aresponses):
+    # test suites read `_responses` as (route, response) pairs and write pairs back
+    aresponses.add("foo.com", "/drop", "get", "dropped")
+    aresponses.add("foo.com", "/keep", "get", "kept", status=201, headers={"X-A": "1"})
+    aresponses._responses[:] = [
+        (route, response)
+        for route, response in aresponses._responses
+        if route.path_pattern != "/drop"
+    ]
+    async with aiohttp.ClientSession() as session:
+        async with session.get("http://foo.com/keep") as response:
+            assert (response.status, response.headers["X-A"]) == (201, "1")
+            assert await response.text() == "kept"
+        with pytest.raises(
+            UnmatchedRequestError, match=r"no route matched GET foo\.com/drop"
+        ):
+            await session.get("http://foo.com/drop")
