@@ -136,6 +136,15 @@ async def test_exceptions_are_raised_as_given():
 
 
 @pytest.mark.asyncio
+async def test_session_outlives_the_mock():
+    async with aiohttp.ClientSession() as s:
+        for _ in range(2):
+            with aioresponses() as m:
+                m.post("http://api.test/", body="ok")
+                assert await (await s.post("http://api.test/")).text() == "ok"
+
+
+@pytest.mark.asyncio
 async def test_redirect_and_raise_for_status_are_real():
     with aioresponses() as m:
         m.get("http://api.test/old", status=302, headers={"Location": "/new"})

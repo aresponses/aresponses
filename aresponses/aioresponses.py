@@ -250,7 +250,7 @@ class aioresponses:
     async def _start_server(self) -> ResponsesMockServer:
         server = ResponsesMockServer()
         await server.__aenter__()
-        server.add(response=self._serve, repeat=server.INFINITY)
+        server.add(response=self._serve_once, repeat=server.INFINITY)
         return server
 
     @staticmethod
@@ -354,6 +354,13 @@ class aioresponses:
         return _request
 
     # server side (runs on the aresponses thread)
+
+    async def _serve_once(self, request: BaseRequest) -> web.StreamResponse:
+        response = await self._serve(request)
+        # aioresponses keeps no connections; a pooled one would outlive the mock
+        # and break the session's next request
+        response.force_close()
+        return response
 
     async def _serve(self, request: BaseRequest) -> web.StreamResponse:
         call = self._calls.get(request.headers.get(_CALL_HEADER, ""))
