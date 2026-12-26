@@ -1,0 +1,486 @@
+"""The aioresponses drop-in.
+
+The API check compares syntax trees. aioresponses' source is fetched from GitHub
+at pinned commits and parsed, never installed, imported or run. A commit never
+changes, so each file is downloaded once and kept in the pytest cache.
+"""
+
+import ast
+import asyncio
+import io
+import json
+import re
+import socket
+import threading
+import urllib.request
+from pathlib import Path
+from types import SimpleNamespace
+
+import aiohttp
+import pytest
+import pytest_socket
+from aiohttp import web
+from aiohttp.test_utils import TestServer
+
+import aresponses.aioresponses as dropin
+from aresponses.aioresponses import CallbackResult, aioresponses
+
+
+@pytest.mark.asyncio
+async def test_payload_and_params():
+    with aioresponses() as m:
+        m.get("http://api.test/users?b=2&a=1", payload={"id": 1})
+        async with aiohttp.ClientSession() as s:
+            r = await s.get("http://api.test/users", params={"a": "1", "b": "2"})
+            assert await r.json() == {"id": 1}
+            assert r.content_type == "application/json"
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("home_assistant_socket_guard")
+async def test_works_while_sockets_are_blocked():
+    with aioresponses() as m:
+        m.get("http://api.test/", body="hi")
+        async with aiohttp.ClientSession() as s:
+            assert await (await s.get("http://api.test/")).text() == "hi"
+
+    # still blocked for everything else; any blocked attempt above warns, and
+    # warnings are errors here
+    with (
+        pytest.warns(UserWarning, match="tried to use socket"),
+        pytest.raises(pytest_socket.SocketBlockedError, match="tried to use socket"),
+    ):
+        socket.socket(socket.AF_INET)
+
+
+def test_failed_start_leaves_no_thread(monkeypatch):
+    async def broken(self):
+        raise OSError("no sockets for you")
+
+    monkeypatch.setattr(dropin.ResponsesMockServer, "__aenter__", broken)
+    m = aioresponses()
+    with pytest.raises(OSError, match="no sockets for you"):
+        m.start()
+    assert not [t for t in threading.enumerate() if t.name == "aresponses"]
+    m.stop()  # nothing to stop: no error
+
+
+def test_stop_twice():
+    original = aiohttp.ClientSession._request
+    m = aioresponses()
+    m.start()
+    m.stop()
+    m.stop()
+    assert aiohttp.ClientSession._request is original
+
+
+@pytest.mark.asyncio
+async def test_regex_and_repeat():
+    with aioresponses() as m:
+        m.post(re.compile(r"https://api\.test/items/\d+"), status=201, repeat=2)
+        async with aiohttp.ClientSession() as s:
+            for n in (1, 2):
+                assert (await s.post(f"https://api.test/items/{n}")).status == 201
+            with pytest.raises(aiohttp.ClientConnectionError, match="items/3"):
+                await s.post("https://api.test/items/3")
+
+
+@pytest.mark.asyncio
+async def test_repeat_forever():
+    with aioresponses() as m:
+        m.get("http://api.test/", repeat=True)
+        async with aiohttp.ClientSession() as s:
+            for _ in range(5):
+                assert (await s.get("http://api.test/")).status == 200
+
+
+@pytest.mark.asyncio
+async def test_unmatched_request():
+    with aioresponses():
+        async with aiohttp.ClientSession() as s:
+            with pytest.raises(
+                aiohttp.ClientConnectionError,
+                match=r"Connection refused: GET http://api\.test/nope",
+            ):
+                await s.get("http://api.test/nope")
+
+
+@pytest.mark.asyncio
+async def test_exception_and_timeout():
+    with aioresponses() as m:
+        m.get("http://api.test/boom", exception=aiohttp.ClientPayloadError("boom"))
+        m.get("http://api.test/slow", timeout=True)
+        async with aiohttp.ClientSession() as s:
+            with pytest.raises(aiohttp.ClientPayloadError, match="boom"):
+                await s.get("http://api.test/boom")
+            with pytest.raises(TimeoutError, match="Connection timeout test"):
+                await s.get("http://api.test/slow")
+
+
+@pytest.mark.asyncio
+async def test_exceptions_are_raised_as_given():
+    with aioresponses() as m:
+        m.get("http://api.test/", body="warm")  # leaves a pooled connection
+        m.get("http://api.test/", exception=aiohttp.ServerDisconnectedError())
+        m.get("http://api.test/", exception=OSError("down"))
+        m.get("http://api.test/", callback=lambda url, **kw: 1 / 0)
+        m.get("http://api.test/", body="after")
+        async with aiohttp.ClientSession() as s:
+            await (await s.get("http://api.test/")).read()
+            # aiohttp would silently retry this on the pooled connection, using
+            # up the next mock
+            with pytest.raises(aiohttp.ServerDisconnectedError, match="disconnected"):
+                await s.get("http://api.test/")
+            with pytest.raises(OSError, match="down") as raised:  # not ClientOSError
+                await s.get("http://api.test/")
+            assert type(raised.value) is OSError
+            with pytest.raises(ZeroDivisionError, match="division by zero"):
+                await s.get("http://api.test/")
+            assert await (await s.get("http://api.test/")).text() == "after"
+
+
+@pytest.mark.asyncio
+async def test_session_outlives_the_mock():
+    async with aiohttp.ClientSession() as s:
+        for _ in range(2):
+            with aioresponses() as m:
+                m.post("http://api.test/", body="ok")
+                assert await (await s.post("http://api.test/")).text() == "ok"
+
+
+@pytest.mark.asyncio
+async def test_callback_may_return_aioresponses_own_result():
+    # what `aioresponses.CallbackResult` holds
+    foreign = SimpleNamespace(
+        method="GET",
+        status=201,
+        body="",
+        content_type="application/json",
+        payload={"a": 1},
+        headers=None,
+        response_class=None,
+        reason=None,
+    )
+
+    with aioresponses() as m:
+        m.get("http://api.test/", callback=lambda url, **kw: foreign)
+        async with aiohttp.ClientSession() as s:
+            r = await s.get("http://api.test/")
+            assert (r.status, await r.json()) == (201, {"a": 1})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "header", [{"Content-Length": "100"}, {"Transfer-Encoding": "chunked"}]
+)
+async def test_framing_headers_follow_the_body(header):
+    with aioresponses() as m:
+        m.get("http://api.test/", body="hello", headers=header)
+        async with aiohttp.ClientSession() as s, asyncio.timeout(2):
+            r = await s.get("http://api.test/")
+            assert await r.text() == "hello"
+            assert r.headers.get("Content-Length") == "5"
+
+
+def test_adding_mocks_leaves_uuid4_alone(monkeypatch):
+    ids = iter(["first-id-the-app-expects"])
+    monkeypatch.setattr("uuid.uuid4", lambda: next(ids))
+    with aioresponses() as m:
+        m.get("http://api.test/")
+    assert next(ids) == "first-id-the-app-expects"
+
+
+@pytest.mark.asyncio
+async def test_proxied_request_matches():
+    with aioresponses() as m:
+        m.get("https://api.test/x?a=%2F", body="ok")
+        async with aiohttp.ClientSession() as s:
+            r = await s.get("https://api.test/x?a=%2F", proxy="http://proxy.test:3128")
+            assert await r.text() == "ok"
+
+
+@pytest.mark.asyncio
+async def test_redirect_and_raise_for_status_are_real():
+    with aioresponses() as m:
+        m.get("http://api.test/old", status=302, headers={"Location": "/new"})
+        m.get("http://api.test/new", status=418)
+        async with aiohttp.ClientSession() as s:
+            r = await s.get("http://api.test/old")
+            assert (r.status, str(r.url), len(r.history)) == (
+                418,
+                "http://api.test/new",
+                1,
+            )
+            with pytest.raises(aiohttp.ClientResponseError, match="418"):
+                r.raise_for_status()
+
+
+@pytest.mark.asyncio
+async def test_callback_runs_on_the_test_loop():
+    loop = asyncio.get_running_loop()
+
+    async def callback(url, **kwargs):
+        assert asyncio.get_running_loop() is loop
+        return CallbackResult(status=202, payload={"url": str(url), **kwargs["json"]})
+
+    with aioresponses() as m:
+        m.put("http://api.test/cb#top", callback=callback)
+        async with aiohttp.ClientSession() as s:
+            r = await s.put("http://api.test/cb#top", json={"x": 1})
+            assert r.status == 202
+            assert await r.json() == {"url": "http://api.test/cb#top", "x": 1}
+
+
+@pytest.mark.asyncio
+async def test_assertions_see_the_call_arguments():
+    with aioresponses() as m:
+        m.post("https://api.test/items", repeat=True)
+        async with aiohttp.ClientSession(
+            base_url="https://api.test", headers={"X-App": "t"}
+        ) as s:
+            await s.post("/items", json={"n": 1})
+            await s.post("/items", json={"n": 2})
+        m.assert_called()
+        m.assert_any_call("https://api.test/items", "POST", json={"n": 1})
+        m.assert_called_with(
+            "https://api.test/items", "POST", json={"n": 2}, headers={"X-App": "t"}
+        )
+        with pytest.raises(AssertionError, match=r"'n': 2.* != .*'n': 3"):
+            m.assert_called_with("https://api.test/items", "POST", json={"n": 3})
+        with pytest.raises(AssertionError, match="call not found"):
+            m.assert_any_call("https://api.test/other")
+        with pytest.raises(AssertionError, match=r"called once\. Called 2 times"):
+            m.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_callback_can_read_an_uploaded_file(tmp_path):
+    received = []
+    with aioresponses() as m:
+        m.post(
+            "http://api.test/",
+            callback=lambda url, data, **kw: received.append(json.loads(data.read())),
+            repeat=2,
+        )
+        (tmp_path / "f.json").write_text('{"from": "file"}')
+        async with aiohttp.ClientSession() as s:
+            await s.post("http://api.test/", data=io.BytesIO(b'{"from": "bytesio"}'))
+            with (tmp_path / "f.json").open("rb") as f:
+                await s.post("http://api.test/", data=f)
+    assert received == [{"from": "bytesio"}, {"from": "file"}]
+
+
+@pytest.mark.asyncio
+async def test_async_generator_body():
+    async def chunks():
+        yield b"a"
+        yield b"b"
+
+    async def failing():
+        yield b"a"
+        raise RuntimeError("upload broke")
+
+    received = []
+
+    async def callback(url, **kwargs):
+        received.append(kwargs["data"])
+
+    with aioresponses() as m:
+        m.post("http://api.test/", callback=callback)
+        m.post("http://api.test/", repeat=True)
+        async with aiohttp.ClientSession() as s:
+            # a 4xx before the upload is read must not stall the client
+            assert (await s.post("http://api.test/", data=chunks())).status == 200
+            assert received == [b"ab"]
+            m.post("http://api.test/early", status=429)
+            r = await s.post("http://api.test/early", data=chunks())
+            assert r.status == 429
+            # as with any real server: the upload error is the cause
+            with pytest.raises(aiohttp.ClientConnectionError) as e:
+                await s.post("http://api.test/", data=failing())
+            assert isinstance(e.value.__cause__, RuntimeError)
+
+
+@pytest.mark.asyncio
+async def test_private_names_test_suites_use():
+    """Suites replace mocks through `_matches` and count `_responses`."""
+    with aioresponses() as m:
+        m.get("http://api.test/", body="old")
+        for key, mock in list(m._matches.items()):
+            if str(mock.url_or_pattern) == "http://api.test/" and mock.method == "GET":
+                del m._matches[key]
+        m.get("http://api.test/", body="new")
+        async with aiohttp.ClientSession() as s:
+            assert await (await s.get("http://api.test/")).text() == "new"
+        assert len(m._responses) == 1
+        m.clear()
+        assert (m._matches, m._responses) == ({}, [])
+
+
+@pytest.mark.asyncio
+async def test_decorator():
+    @aioresponses(param="mocked")
+    async def check(mocked):
+        mocked.get("http://api.test/", body="hi")
+        async with aiohttp.ClientSession() as s:
+            assert await (await s.get("http://api.test/")).text() == "hi"
+        mocked.assert_called_once()
+
+    await check()
+
+
+@pytest.mark.asyncio
+async def test_passthrough():
+    async def real(request):
+        return web.Response(text="real")
+
+    app = web.Application()
+    app.router.add_get("/", real)
+    async with TestServer(app) as server:
+        url = str(server.make_url("/"))
+        with aioresponses(passthrough=[url]) as m:
+            async with aiohttp.ClientSession() as s:
+                assert await (await s.get(url)).text() == "real"
+            m.assert_not_called()
+        with aioresponses(passthrough_unmatched=True):
+            async with aiohttp.ClientSession() as s:
+                assert await (await s.get(url)).text() == "real"
+
+
+def test_outlives_the_event_loop():
+    """Started outside any loop, like a sync pytest fixture."""
+    m = aioresponses()
+    m.start()
+    try:
+        m.get("http://api.test/", body="sync")
+
+        async def fetch():
+            async with aiohttp.ClientSession() as s:
+                return await (await s.get("http://api.test/")).text()
+
+        assert asyncio.run(fetch()) == "sync"
+    finally:
+        m.stop()
+
+
+# aioresponses commits whose public API the drop-in must match. Add new releases here.
+AIORESPONSES_COMMITS = {
+    "0.7.9": "f95f26bdf226b0c8329e7d4e96b623a3dc33ab22",
+}
+
+# Deliberate differences: (class, member) -> why
+ALLOWED = {
+    ("aioresponses", "__init__"): "explicit keyword args instead of popping **kwargs",
+    ("aioresponses", "patcher"): "there is no unittest.mock patcher",
+    ("aioresponses", "match"): "matching happens in the server",
+    ("CallbackResult", "response_class"): "responses are real; response_class raises",
+}
+
+
+def _fetch(pytestconfig: pytest.Config, commit: str, path: str) -> Path:
+    assert pytestconfig.cache is not None
+    cached = pytestconfig.cache.mkdir("aioresponses-source") / (
+        f"{commit}-{path.replace('/', '-')}"
+    )
+    if not cached.exists():
+        url = (
+            f"https://raw.githubusercontent.com/pnuckowski/aioresponses/{commit}/{path}"
+        )
+        with urllib.request.urlopen(url, timeout=30) as r:
+            cached.write_bytes(r.read())
+    return cached
+
+
+@pytest.mark.parametrize(
+    "commit", AIORESPONSES_COMMITS.values(), ids=AIORESPONSES_COMMITS.keys()
+)
+def test_matches_aioresponses_api(pytestconfig, commit):
+    def fetch(name: str) -> ast.Module:
+        return ast.parse(
+            _fetch(pytestconfig, commit, f"aioresponses/{name}").read_text()
+        )
+
+    theirs_module, theirs_core = fetch("__init__.py"), fetch("core.py")
+    ours_module = ast.parse(Path(dropin.__file__).read_text())
+    theirs, ours = _classes(theirs_core), _classes(ours_module)
+
+    problems = [
+        f"missing export: {name}"
+        for name in sorted(_exports(theirs_module) - _exports(ours_module))
+    ]
+    for cls_name in sorted(_exports(theirs_module) & theirs.keys() & ours.keys()):
+        mine = _members(ours[cls_name])
+        for member, sig in _members(theirs[cls_name]).items():
+            if (cls_name, member) in ALLOWED:
+                continue
+            if member not in mine:
+                problems.append(f"{cls_name}.{member} missing (theirs: {sig})")
+            elif mine[member] != sig:
+                problems.append(
+                    f"{cls_name}.{member} differs\n  theirs: {sig}\n  ours:   {mine[member]}"
+                )
+    assert not problems, "\n".join(problems)
+
+
+def _exports(module: ast.Module) -> set[str]:
+    for node in module.body:
+        if isinstance(node, ast.Assign) and any(
+            isinstance(t, ast.Name) and t.id == "__all__" for t in node.targets
+        ):
+            return set(ast.literal_eval(node.value))
+    return set()
+
+
+def _classes(module: ast.Module) -> dict[str, ast.ClassDef]:
+    return {n.name: n for n in module.body if isinstance(n, ast.ClassDef)}
+
+
+def _members(cls: ast.ClassDef) -> dict[str, str]:
+    """Public methods (by signature) and attributes of a class."""
+    found: dict[str, str] = {}
+    for node in cls.body:
+        if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            found[node.target.id] = "attribute"
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            found[node.name] = _signature(node)
+            if node.name == "__init__":  # self.x = ... attributes
+                for sub in ast.walk(node):
+                    targets = sub.targets if isinstance(sub, ast.Assign) else []
+                    if isinstance(sub, ast.AnnAssign):
+                        targets = [sub.target]
+                    for t in targets:
+                        if (
+                            isinstance(t, ast.Attribute)
+                            and isinstance(t.value, ast.Name)
+                            and t.value.id == "self"
+                        ):
+                            found.setdefault(t.attr, "attribute")
+    dunders = {"__init__", "__enter__", "__exit__", "__call__"}
+    return {
+        name: sig
+        for name, sig in found.items()
+        if not name.startswith("_") or name in dunders
+    }
+
+
+def _signature(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> str:
+    """Parameter names, kinds and defaults; annotations are ignored."""
+    a = fn.args
+
+    def param(arg: ast.arg, default: ast.expr | None) -> str:
+        return arg.arg + (f"={ast.unparse(default)}" if default else "")
+
+    positional = a.posonlyargs + a.args
+    defaults = [None] * (len(positional) - len(a.defaults)) + list(a.defaults)
+    params = [param(p, d) for p, d in zip(positional, defaults, strict=True)]
+    if a.posonlyargs:
+        params.insert(len(a.posonlyargs), "/")
+    if a.vararg:
+        params.append(f"*{a.vararg.arg}")
+    elif a.kwonlyargs:
+        params.append("*")
+    params += [param(p, d) for p, d in zip(a.kwonlyargs, a.kw_defaults, strict=True)]
+    if a.kwarg:
+        params.append(f"**{a.kwarg.arg}")
+    prefix = "async " if isinstance(fn, ast.AsyncFunctionDef) else ""
+    return f"{prefix}{fn.name}({', '.join(params)})"

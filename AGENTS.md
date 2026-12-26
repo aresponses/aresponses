@@ -1,7 +1,8 @@
 # aresponses
 
 Pytest fixture / context manager that mocks `aiohttp` client requests by running a real
-local `aiohttp` server and monkeypatching `TCPConnector._resolve_host`,
+`aiohttp` server in-process and monkeypatching `TCPConnector._create_connection` (each
+connection is a socket pair, one end served by the mock, so nothing listens on a port),
 `ClientRequest.is_ssl` and `ClientRequest.__init__` so every request lands on it.
 All logic is in `aresponses/main.py`.
 
@@ -28,7 +29,9 @@ All logic is in `aresponses/main.py`.
 - Prefer `monkeypatch` over other mocks.
 - Mirror the source-tree layout in `tests/`.
 - Don't depend on third-party hosts; use a local `aiohttp.test_utils.TestServer`.
-  `test_passthrough` (example.com) is the one deliberate exception.
+  The deliberate exceptions are `test_passthrough` (example.com) and
+  `test_matches_aioresponses_api` (aioresponses source from GitHub at pinned
+  commits, parsed but never run, cached).
 
 #### Exceptions
 - Catch only specific exceptions—never blanket `except:` blocks.

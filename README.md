@@ -22,16 +22,20 @@ Add routes and responses via the `aresponses.add` method:
 
 ```python
 def add(
-    host_pattern=ANY, 
-    path_pattern=ANY, 
-    method_pattern=ANY, 
-    response="", 
-    *, 
-    route=None, 
-    body_pattern=ANY, 
-    match_querystring=False, 
-    repeat=1
-    )
+    host_pattern=ANY,
+    path_pattern=ANY,
+    method_pattern=ANY,
+    response="",
+    *,
+    route=None,
+    body_pattern=ANY,
+    headers_pattern=None,
+    match_querystring=None,
+    match_fn=None,
+    repeat=1,
+    status=None,
+    headers=None,
+)
 ```
 
 When a request is received the first matching response will be returned
@@ -178,8 +182,6 @@ async def test_history(aresponses):
 
 #### Context manager usage
 ```python
-import asyncio
-
 import aiohttp
 import pytest
 import aresponses
@@ -187,20 +189,18 @@ import aresponses
 
 @pytest.mark.asyncio
 async def test_foo():
-    loop = asyncio.get_running_loop()
-    async with aresponses.ResponsesMockServer(loop=loop) as arsps:
-        arsps.add('foo.com', '/', 'get', 'hi there!!')
-        arsps.add(arsps.ANY, '/', 'get', arsps.Response(text='hey!'))
-        
-        async with aiohttp.ClientSession(loop=loop) as session:
-            async with session.get('http://foo.com') as response:
+    async with aresponses.ResponsesMockServer() as arsps:
+        arsps.add("foo.com", "/", "get", "hi there!!")
+        arsps.add(arsps.ANY, "/", "get", arsps.Response(text="hey!"))
+
+        async with aiohttp.ClientSession() as session:
+            async with session.get("http://foo.com") as response:
                 text = await response.text()
-                assert text == 'hi there!!'
-            
-            async with session.get('https://google.com') as response:
+                assert text == "hi there!!"
+
+            async with session.get("https://google.com") as response:
                 text = await response.text()
-                assert text == 'hey!'
-        
+                assert text == "hey!"
 ```
 
 #### working with [pytest-aiohttp](https://github.com/aio-libs/pytest-aiohttp)
@@ -208,6 +208,51 @@ async def test_foo():
 pytest-aiohttp fixtures like `aiohttp_client` work alongside the `aresponses`
 fixture. aresponses intercepts requests to your local test server too, so let
 them through with `aresponses.add_local_passthrough()`.
+
+#### aioresponses drop-in
+
+Tests written for [aioresponses](https://github.com/pnuckowski/aioresponses)
+run unchanged after swapping one import:
+
+```python
+# from aioresponses import aioresponses, CallbackResult
+from aresponses.aioresponses import aioresponses, CallbackResult
+```
+
+Delete any `import aioresponses.core` workaround (common for aiohttp 3.14)
+when you switch.
+
+Requests go to a real aiohttp server in the test process, so responses behave
+like real aiohttp ones, which differs from aioresponses' fake responses in a
+few places:
+
+- A POST that gets a 307 redirect stays a POST, as HTTP requires.
+- If a redirect target isn't mocked, the error names the target.
+- Responses carry the server's `Content-Length`, `Date` and `Server` headers,
+  and `Connection: close`. Mocked `Content-Length` and `Transfer-Encoding`
+  headers are dropped; aiohttp sets the real ones.
+- Cookies set by mocked responses land in the session's cookie jar.
+- `response.request_info.headers` includes aiohttp's default request headers,
+  plus the `AResponsesIsSSL` and `AResponsesCallId` headers aresponses uses to
+  route the request.
+- Request bodies are really sent, so a body aiohttp can't send raises, and an
+  error inside a streamed upload arrives wrapped in `ClientConnectionError`.
+  Callbacks get a streamed upload's bytes, or a file upload as a `BytesIO`,
+  as `data`. A request that promises more bytes than it sends waits for them,
+  as a real server would.
+- aiohttp's own rules apply: a session can't be used from another event loop,
+  its timeouts run on the loop's clock (so tests that fake that clock can trip
+  them), and URLs it rejects (no host, or a scheme other than http/https)
+  fail before any mock is consulted.
+- Mocks match the `Host` header, so a request that overrides it matches
+  against the override.
+- HTTP methods aiohttp's server doesn't know, such as `LIST`, get a 400.
+- Query strings match as in aioresponses 0.7.9, not 0.7.8, which decoded
+  them twice.
+- Closing the session inside a callback aborts the request in flight with
+  `Connector is closed`, as it would for a real request.
+
+Not supported: `CallbackResult(response_class=...)`.
 
 ## Contributing
 
