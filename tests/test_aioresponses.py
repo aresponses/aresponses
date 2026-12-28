@@ -222,6 +222,55 @@ async def test_mock_url_with_its_default_port_matches(url):
 
 
 @pytest.mark.asyncio
+async def test_lowercase_method_works_with_assertions():
+    with aioresponses() as m:
+        m.get("http://api.test/a", body="ok")
+        m.post("http://api.test/b", body="ok")
+        async with aiohttp.ClientSession() as s:
+            assert await (await s.request("get", "http://api.test/a")).text() == "ok"
+            assert await (await s.request("post", "http://api.test/b")).text() == "ok"
+        m.assert_called_with("http://api.test/a", method="get")
+        m.assert_called_with("http://api.test/a", method="GET")
+        m.assert_called_with("http://api.test/b", method="post")
+        m.assert_any_call("http://api.test/b", method="POST")
+
+
+@pytest.mark.asyncio
+async def test_userinfo_and_trailing_dot_urls_match():
+    with aioresponses() as m:
+        m.get("http://alice:pw@api.test/x", body="alice")
+        m.get("http://api.test./y", body="dot", repeat=2)
+        async with aiohttp.ClientSession() as s:
+            assert await (await s.get("http://alice:pw@api.test/x")).text() == "alice"
+            with pytest.raises(
+                aiohttp.ClientConnectionError, match="Connection refused"
+            ):
+                await s.get("http://bob:pw@api.test/x")
+            assert await (await s.get("http://api.test./y")).text() == "dot"
+            assert (
+                await (
+                    await s.get("http://api.test./y", proxy="http://proxy.test:3128")
+                ).text()
+                == "dot"
+            )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "pattern",
+    [
+        re.compile(r"http://exämple\.test/hi"),
+        re.compile(r"http://xn--exmple-cua\.test/hi"),
+    ],
+)
+async def test_idna_regex_matches_non_ascii_host(pattern):
+    with aioresponses() as m:
+        m.get(pattern, body="ok")
+        async with aiohttp.ClientSession() as s:
+            assert await (await s.get("http://exämple.test/hi")).text() == "ok"
+
+
+@pytest.mark.asyncio
 async def test_repeat_zero_never_runs_out():
     with aioresponses() as m:
         m.get("http://api.test/", body="ok", repeat=0)
