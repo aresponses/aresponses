@@ -11,6 +11,7 @@ import io
 import json
 import re
 import socket
+import sys
 import threading
 import urllib.request
 from pathlib import Path
@@ -24,6 +25,7 @@ from aiohttp.test_utils import TestServer
 from yarl import URL
 
 import aresponses.aioresponses as dropin
+from aresponses import ResponsesMockServer, UnmatchedRequestError
 from aresponses.aioresponses import CallbackResult, aioresponses
 
 
@@ -286,6 +288,60 @@ async def test_mocks_nest_and_stop_in_any_order():
         outer.stop()
         inner.stop()
     assert aiohttp.ClientSession._request is not dropin._request
+
+
+@pytest.mark.asyncio
+async def test_core_mock_nested_inside_dropin_owns_requests():
+    seen_headers = []
+    with aioresponses() as outer:
+        outer.get("http://api.test/outer", body="outer", repeat=True)
+        async with aiohttp.ClientSession() as s:
+            assert await (await s.get("http://api.test/outer")).text() == "outer"
+            async with ResponsesMockServer() as inner:
+
+                def handler(req):
+                    seen_headers.append(dict(req.headers))
+                    return "inner"
+
+                inner.add("api.test", "/inner", "get", handler)
+                assert await (await s.get("http://api.test/inner")).text() == "inner"
+                with pytest.raises(UnmatchedRequestError, match="no route matched"):
+                    await s.get("http://api.test/missing")
+
+            assert outer._call_count() == 1
+            assert dropin._CALL_HEADER not in seen_headers[0]
+            assert await (await s.get("http://api.test/outer")).text() == "outer"
+
+
+def test_concurrent_start_stop_across_threads_restores_patches():
+    orig_request = aiohttp.ClientSession._request
+    orig_connect = aiohttp.TCPConnector._create_connection
+    prev_interval = sys.getswitchinterval()
+    sys.setswitchinterval(1e-6)
+    try:
+        for _ in range(25):
+            barrier = threading.Barrier(4)
+            errors: list[BaseException] = []
+
+            def worker(b=barrier, errs=errors):
+                try:
+                    b.wait(timeout=5)
+                    m = aioresponses()
+                    m.start()
+                    m.stop()
+                except BaseException as exc:  # noqa: BLE001
+                    errs.append(exc)
+
+            threads = [threading.Thread(target=worker) for _ in range(4)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=10)
+            assert not errors, errors
+            assert aiohttp.ClientSession._request is orig_request
+            assert aiohttp.TCPConnector._create_connection is orig_connect
+    finally:
+        sys.setswitchinterval(prev_interval)
 
 
 @pytest.mark.asyncio
