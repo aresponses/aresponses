@@ -80,6 +80,14 @@ def _without_default_port(url: URL) -> URL:
     return url
 
 
+def _wire_url(url: URL) -> URL:
+    # aiohttp drops fragment, userinfo, default port and trailing host dot on the wire
+    url = _without_default_port(url.with_fragment(None).with_user(None))
+    if url.raw_host and url.raw_host.endswith("."):
+        url = url.with_host(url.raw_host.rstrip("."))
+    return url
+
+
 class CallbackResult:
     def __init__(
         self,
@@ -155,7 +163,16 @@ class _Mock:
         if self.method != method.upper():
             return False
         if isinstance(self.url_or_pattern, Pattern):
-            return bool(self.url_or_pattern.match(str(url)))
+            if self.url_or_pattern.match(str(url)):
+                return True
+            if url.raw_host and "xn--" in url.raw_host and url.host:
+                authority = url.raw_authority.replace(url.raw_host, url.host, 1)
+                return bool(
+                    self.url_or_pattern.match(
+                        f"{url.scheme}://{authority}{url.raw_path_qs}"
+                    )
+                )
+            return False
         return self.url_or_pattern == url
 
     def use(self) -> bool:
@@ -378,12 +395,13 @@ class aioresponses:
 
         if session.headers:
             kwargs["headers"] = session._prepare_headers(kwargs.get("headers"))
-        record = _request_call(method, *args, **kwargs)
+        method_upper = method.upper()
+        record = _request_call(method_upper, *args, **kwargs)
         call_id = str(next(_CALL_IDS))
         loop = asyncio.get_running_loop()
         kwargs_seen = {"allow_redirects": True, **kwargs}
         with self._lock:
-            self.requests.setdefault((method, url), []).append(record)
+            self.requests.setdefault((method_upper, url), []).append(record)
             self._calls[call_id] = _Call(loop, url, kwargs_seen, record)
         headers = CIMultiDict(kwargs.get("headers") or {})
         headers[_CALL_HEADER] = call_id
@@ -424,9 +442,7 @@ class aioresponses:
         body = await request.read()  # like a real server, take the upload first
         if call is not None and hasattr(call.record.kwargs.get("data"), "__aiter__"):
             call.record.kwargs["data"] = body  # aioresponses records what was sent
-        if call is not None and url == _without_default_port(
-            call.url.with_fragment(None)
-        ):  # no redirect
+        if call is not None and _wire_url(url) == _wire_url(call.url):  # no redirect
             url = call.url  # callbacks see the URL as given, fragment and all
         mock = self._take(
             request.method, _without_default_port(url.with_fragment(None))
