@@ -198,6 +198,7 @@ class aioresponses:
         self._responses: list[ClientResponse] = []
         self._lock = threading.Lock()
         self._calls: dict[str, _Call] = {}
+        self._passthrough_loop: asyncio.AbstractEventLoop | None = None
         # not uuid4: tests that patch uuid.uuid4 would see mocks use up their ids
         self._mock_ids = itertools.count()
         self._thread: threading.Thread | None = None
@@ -350,6 +351,10 @@ class aioresponses:
     def options(self, url: URL | str | Pattern[str], **kwargs: Any) -> None:
         self.add(url, method=hdrs.METH_OPTIONS, **kwargs)
 
+    def _is_passthrough(self, url: URL) -> bool:
+        text = str(url)
+        return any(text.startswith(prefix) for prefix in self._passthrough_prefixes)
+
     # client side: record the call, tag it, send it for real
 
     async def _request(self, session, method, str_or_url, *args, **kwargs):
@@ -357,8 +362,12 @@ class aioresponses:
         url = normalize_url(
             merge_params(session._build_url(str_or_url), kwargs.get("params"))
         )
-        if any(str(url).startswith(prefix) for prefix in self._passthrough_prefixes):
-            return await original(session, method, str_or_url, *args, **kwargs)
+        if self._is_passthrough(url):
+            self._passthrough_loop = asyncio.get_running_loop()
+            try:
+                return await original(session, method, str_or_url, *args, **kwargs)
+            except _Raise as e:
+                raise e.exception from None
 
         if session.headers:
             kwargs["headers"] = session._prepare_headers(kwargs.get("headers"))
@@ -385,23 +394,29 @@ class aioresponses:
 
     async def _serve(self, request: BaseRequest) -> web.StreamResponse:
         call_id = request.headers.get(_CALL_HEADER)
-        if call_id is None:  # a `passthrough` prefix
+        call: _Call | None = None
+        if call_id is not None:
+            call = self._calls.get(call_id)
+            if call is None:  # the client gave up (say its upload failed) and left
+                error = ClientConnectionError(
+                    f"aresponses: request {call_id} abandoned"
+                )
+                return self._server._client_error_response(error)
+
+        raw_url = URL(
+            f"{request.scheme}://{request.host}{request.rel_url.raw_path_qs}",
+            encoded=True,
+        )
+        url = normalize_url(raw_url)
+        if self._is_passthrough(url) or self._is_passthrough(raw_url):
             return await self._server.passthrough(request)
-        call = self._calls.get(call_id)
-        if call is None:  # the client gave up (say its upload failed) and left
-            error = ClientConnectionError(f"aresponses: request {call_id} abandoned")
-            return self._server._client_error_response(error)
 
         body = await request.read()  # like a real server, take the upload first
-        if hasattr(call.record.kwargs.get("data"), "__aiter__"):
+        if call is not None and hasattr(call.record.kwargs.get("data"), "__aiter__"):
             call.record.kwargs["data"] = body  # aioresponses records what was sent
-        url = normalize_url(
-            URL(
-                f"{request.scheme}://{request.host}{request.rel_url.raw_path_qs}",
-                encoded=True,
-            )
-        )
-        if url == _without_default_port(call.url.with_fragment(None)):  # no redirect
+        if call is not None and url == _without_default_port(
+            call.url.with_fragment(None)
+        ):  # no redirect
             url = call.url  # callbacks see the URL as given, fragment and all
         mock = self._take(
             request.method, _without_default_port(url.with_fragment(None))
@@ -415,17 +430,22 @@ class aioresponses:
 
         result = mock.result
         if mock.callback is not None:
-            kwargs = call.kwargs
+            kwargs = call.kwargs if call is not None else {}
             data = kwargs.get("data")
             # sending used these up: hand over what was sent
             if hasattr(data, "__aiter__"):
                 kwargs = {**kwargs, "data": body}
             elif hasattr(data, "read"):  # a file, now at its end
                 kwargs = {**kwargs, "data": io.BytesIO(body)}
+            cb_loop = call.loop if call is not None else self._passthrough_loop
             try:
-                result = (
-                    await _call_on(call.loop, mock.callback, url, **kwargs) or result
-                )
+                if cb_loop is not None:
+                    result = (
+                        await _call_on(cb_loop, mock.callback, url, **kwargs) or result
+                    )
+                else:
+                    res = mock.callback(url, **kwargs)
+                    result = (await res if inspect.isawaitable(res) else res) or result
             except BaseException as e:  # noqa: BLE001 - raised where the request was made
                 _raise_if_not_the_mocks(e)
                 return self._server._client_error_response(_Raise(e))
