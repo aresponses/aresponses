@@ -869,7 +869,7 @@ class ResponsesMockServer(BaseTestServer):
             )
         return self._passthrough_session
 
-    async def passthrough(self, request: BaseRequest) -> web.Response:
+    async def passthrough(self, request: BaseRequest) -> StreamResponse:
         """Make non-mocked network request"""
         url = URL(f"{request.scheme}://{request.host}{request.raw_path}", encoded=True)
         strip_request_headers = _hop_by_hop_names(request.headers) | {"expect"}
@@ -904,6 +904,17 @@ class ResponsesMockServer(BaseTestServer):
                 for k, v in r.headers.items()
                 if k.lower() not in strip_response_headers
             )
+            if r.content_length is None and request.method != "HEAD":
+                # no declared length (server-sent events, long polling): pass on
+                # each chunk as it arrives rather than waiting for the end
+                stream = StreamResponse(
+                    status=r.status, reason=r.reason, headers=response_headers
+                )
+                await stream.prepare(request)
+                async for chunk in r.content.iter_any():
+                    await stream.write(chunk)
+                await stream.write_eof()
+                return stream
             data = await r.read()
             return self.Response(
                 body=data, status=r.status, reason=r.reason, headers=response_headers

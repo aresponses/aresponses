@@ -428,7 +428,7 @@ class aioresponses:
                     return mock
         return None
 
-    async def _passthrough(self, request: BaseRequest) -> web.Response:
+    async def _passthrough(self, request: BaseRequest) -> web.StreamResponse:
         headers = request.headers.copy()
         headers.popall(_CALL_HEADER, None)
         return await self._server.passthrough(request.clone(headers=headers))
