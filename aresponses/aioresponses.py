@@ -39,7 +39,11 @@ from aiohttp.web_request import BaseRequest
 from multidict import CIMultiDict, MultiDict
 from yarl import URL
 
-from aresponses.main import ResponsesMockServer, _DirectTCPConnector
+from aresponses.main import (
+    ResponsesMockServer,
+    _DirectTCPConnector,
+    _raise_if_not_the_mocks,
+)
 
 __all__ = ["CallbackResult", "RequestCall", "aioresponses"]
 
@@ -422,7 +426,8 @@ class aioresponses:
                 result = (
                     await _call_on(call.loop, mock.callback, url, **kwargs) or result
                 )
-            except Exception as e:  # noqa: BLE001 - raised where the request was made
+            except BaseException as e:  # noqa: BLE001 - raised where the request was made
+                _raise_if_not_the_mocks(e)
                 return self._server._client_error_response(_Raise(e))
         if mock.exception is not None:
             return self._server._client_error_response(_Raise(mock.exception))

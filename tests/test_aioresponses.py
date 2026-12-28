@@ -518,6 +518,20 @@ async def test_streamed_passthrough_leaves_the_session_usable():
                     assert await r.text() == "posted"
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", [pytest.fail, pytest.skip])
+async def test_pytest_outcome_in_a_callback_reaches_the_test(outcome):
+    def callback(url, **kwargs):
+        outcome("asked for the wrong page")
+
+    with aioresponses() as m:
+        m.get("http://api.test/items", callback=callback)
+        m.get("http://api.test/items", body="what a retry would get")
+        async with aiohttp.ClientSession() as s:
+            with pytest.raises(outcome.Exception, match="asked for the wrong page"):
+                await s.get("http://api.test/items")
+
+
 def test_outlives_the_event_loop():
     """Started outside any loop, like a sync pytest fixture."""
     m = aioresponses()
