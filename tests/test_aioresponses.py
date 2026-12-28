@@ -448,6 +448,42 @@ async def test_assertions_see_the_call_arguments():
 
 
 @pytest.mark.asyncio
+async def test_assert_called_with_args_to_match():
+    with aioresponses() as m:
+        m.post("https://api.test/items")
+        async with aiohttp.ClientSession() as s:
+            await s.post(
+                "https://api.test/items", json={"n": 1}, headers={"X-App": "t"}
+            )
+        m.assert_called_with(
+            "https://api.test/items",
+            "POST",
+            args_to_match=["json"],
+            json={"n": 1},
+        )
+        with pytest.raises(AssertionError, match=r"!='|!="):
+            m.assert_called_with(
+                "https://api.test/items",
+                "POST",
+                args_to_match=["json"],
+                json={"n": 2},
+            )
+        with pytest.raises(AssertionError, match=r"!="):
+            m.assert_called_with(
+                "https://api.test/items",
+                "POST",
+                args_to_match=["headers"],
+            )
+        with pytest.raises(AssertionError, match=r"!="):
+            m.assert_called_with(
+                "https://api.test/items",
+                "POST",
+                args_to_match=["missing"],
+                missing=1,
+            )
+
+
+@pytest.mark.asyncio
 async def test_callback_can_read_an_uploaded_file(tmp_path):
     received = []
     with aioresponses() as m:

@@ -538,7 +538,9 @@ class aioresponses:
             failed = actual != expected
         else:
             failed = any(
-                arg not in actual.kwargs or actual.kwargs[arg] != expected.kwargs[arg]
+                arg not in actual.kwargs
+                or arg not in expected.kwargs
+                or actual.kwargs[arg] != expected.kwargs[arg]
                 for arg in args_to_match
             )
         if failed:
