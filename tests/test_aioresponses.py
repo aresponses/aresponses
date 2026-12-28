@@ -437,6 +437,69 @@ async def test_passthrough():
 
 
 @pytest.mark.asyncio
+async def test_passthrough_redirect_does_not_leak_to_network():
+    """A passthrough upstream redirecting to a non-passthrough URL must be
+    mocked or refused, never forwarded to the real server."""
+    secret_hits = 0
+
+    async def secret(request):
+        nonlocal secret_hits
+        secret_hits += 1
+        return web.Response(text="leaked")
+
+    app_secret = web.Application()
+    app_secret.router.add_get("/secret", secret)
+
+    async with TestServer(app_secret) as secret_srv:
+        secret_url = str(secret_srv.make_url("/secret"))
+
+        async def redir(request):
+            raise web.HTTPFound(location=secret_url)
+
+        app_redir = web.Application()
+        app_redir.router.add_get("/start", redir)
+
+        async with TestServer(app_redir) as redir_srv:
+            start_url = str(redir_srv.make_url("/start"))
+
+            with aioresponses(passthrough=[start_url]) as m:
+                m.get(secret_url, body="mocked")
+                async with aiohttp.ClientSession() as s:
+                    assert await (await s.get(start_url)).text() == "mocked"
+                    with pytest.raises(
+                        aiohttp.ClientConnectionError, match="Connection refused"
+                    ):
+                        await s.get(start_url)
+
+    assert secret_hits == 0
+
+
+@pytest.mark.asyncio
+async def test_mock_redirect_to_passthrough_succeeds():
+    """A mocked URL redirecting to a passthrough prefix reaches the upstream
+    without leaking aresponses headers."""
+    seen_headers = []
+
+    async def real(request):
+        seen_headers.append(dict(request.headers))
+        return web.Response(text="from-upstream")
+
+    app = web.Application()
+    app.router.add_get("/target", real)
+
+    async with TestServer(app) as server:
+        target_url = str(server.make_url("/target"))
+        with aioresponses(passthrough=[target_url]) as m:
+            m.get("http://api.test/go", status=302, headers={"Location": target_url})
+            async with aiohttp.ClientSession() as s:
+                assert (
+                    await (await s.get("http://api.test/go")).text() == "from-upstream"
+                )
+
+    assert not [k for k in seen_headers[0] if k.lower().startswith("aresponses")]
+
+
+@pytest.mark.asyncio
 async def test_abandoned_request_never_passes_through():
     """A mocked request the client gave up on (say its upload failed) can reach
     the server after its record is gone; it was once sent to the real host."""
