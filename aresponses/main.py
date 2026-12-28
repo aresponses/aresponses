@@ -912,12 +912,12 @@ class ResponsesMockServer(BaseTestServer):
         self._client_errors.clear()
 
         try:
+            await self.close()  # first: a handler still running may open the session
+        finally:
             if self._passthrough_session is not None:
                 session = self._passthrough_session
                 self._passthrough_session = None
                 await session.close()
-        finally:
-            await self.close()
 
         if self._strict and exc_type is None:
             self.assert_plan_strictly_followed()

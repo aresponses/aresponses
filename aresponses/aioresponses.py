@@ -373,9 +373,13 @@ class aioresponses:
         return response
 
     async def _serve(self, request: BaseRequest) -> web.StreamResponse:
-        call = self._calls.get(request.headers.get(_CALL_HEADER, ""))
-        if call is None:  # a `passthrough` prefix
+        call_id = request.headers.get(_CALL_HEADER)
+        if call_id is None:  # a `passthrough` prefix
             return await self._passthrough(request)
+        call = self._calls.get(call_id)
+        if call is None:  # the client gave up (say its upload failed) and left
+            error = ClientConnectionError(f"aresponses: request {call_id} abandoned")
+            return self._server._client_error_response(error)
 
         body = await request.read()  # like a real server, take the upload first
         url = normalize_url(

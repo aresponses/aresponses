@@ -347,6 +347,24 @@ async def test_passthrough():
                 assert await (await s.get(url)).text() == "real"
 
 
+@pytest.mark.asyncio
+async def test_abandoned_request_never_passes_through():
+    """A mocked request the client gave up on (say its upload failed) can reach
+    the server after its record is gone; it was once sent to the real host."""
+
+    async def real(request):
+        return web.Response(text="real")
+
+    app = web.Application()
+    app.router.add_get("/", real)
+    async with TestServer(app) as server:
+        url = str(server.make_url("/"))
+        with aioresponses(passthrough=[url]):  # skips tagging, so the stale tag stays
+            async with aiohttp.ClientSession() as s:
+                with pytest.raises(aiohttp.ClientConnectionError, match="abandoned"):
+                    await s.get(url, headers={dropin._CALL_HEADER: "gone"})
+
+
 def test_outlives_the_event_loop():
     """Started outside any loop, like a sync pytest fixture."""
     m = aioresponses()
