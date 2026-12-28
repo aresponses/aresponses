@@ -158,6 +158,9 @@ request to bypass mocking.
     aresponses.add('example.com', '/', 'get', aresponses.passthrough)
 ```
 
+A response without a `Content-Length` (server-sent events, long polling) is
+streamed to the client as it arrives, so its `history` entry has no body.
+
 #### Inspecting history
 History of calls can be inspected via `aresponses.history` which returns
 the namedTuple `RoutingLog(request, route, response)`

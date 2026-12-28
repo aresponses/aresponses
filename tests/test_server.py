@@ -1766,3 +1766,34 @@ async def test_non_ascii_hosts_match(aresponses, pattern, url):
     aresponses.add(pattern, "/", "get", "x")
     async with aiohttp.ClientSession() as session, session.get(url) as response:
         assert await response.text() == "x"
+
+
+@pytest.mark.asyncio
+async def test_passthrough_streams_a_response_without_a_length():
+    """Server-sent events and long polls reach the client as they arrive."""
+    release = asyncio.Event()
+
+    async def events(request):
+        response = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+        await response.prepare(request)
+        await response.write(b"data: first\n\n")
+        await release.wait()
+        await response.write(b"data: second\n\n")
+        await response.write_eof()
+        return response
+
+    app = web.Application()
+    app.router.add_get("/events", events)
+    async with AiohttpTestServer(app) as server:
+        url = server.make_url("/events")
+        async with (
+            aresponses_mod.ResponsesMockServer() as arsps,
+            aiohttp.ClientSession() as session,
+        ):
+            arsps.add(f"{url.host}:{url.port}", "/events", "get", arsps.passthrough)
+            async with await asyncio.wait_for(session.get(url), 5) as response:
+                first = await asyncio.wait_for(response.content.readany(), 5)
+                assert first == b"data: first\n\n"
+                release.set()
+                assert await response.read() == b"data: second\n\n"
+            assert response.headers["Content-Type"] == "text/event-stream"
