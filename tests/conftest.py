@@ -1,5 +1,17 @@
+import gc
+
 import pytest
 import pytest_socket
+
+
+@pytest.fixture(autouse=True)
+def _collect_garbage():
+    """Fail a leak (an unclosed session, say) in the test that made it.
+
+    Otherwise it surfaces whenever the collector next runs, in a random test.
+    """
+    yield
+    gc.collect()
 
 
 @pytest.fixture
