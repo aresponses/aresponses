@@ -883,7 +883,9 @@ class ResponsesMockServer(BaseTestServer):
 
     async def passthrough(self, request: BaseRequest) -> StreamResponse:
         """Make non-mocked network request"""
-        url = URL(f"{request.scheme}://{request.host}{request.raw_path}", encoded=True)
+        # raw_path_qs, not str(): yarl writes a relative "//x" as "////x"
+        target = request.rel_url.raw_path_qs
+        url = URL(f"{request.scheme}://{request.host}{target}", encoded=True)
         strip_request_headers = _hop_by_hop_names(request.headers) | {"expect"}
         # aresponses' own routing headers (e.g. the aioresponses drop-in's call id)
         strip_request_headers |= {

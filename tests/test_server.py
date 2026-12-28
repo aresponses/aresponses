@@ -1809,10 +1809,17 @@ async def test_proxied_request_routes_on_its_target(aresponses):
 
 
 @pytest.mark.asyncio
-async def test_proxied_request_passes_through_to_its_target():
-    async with AiohttpTestServer(_real_app()) as server, aiohttp.ClientSession() as s:
-        url = server.make_url("/hello")
+@pytest.mark.parametrize("path", ["/hello", "//hello"])
+async def test_proxied_request_passes_through_to_its_target(path):
+    async def hello(request):
+        return web.Response(text=request.raw_path)
+
+    app = web.Application()
+    app.router.add_get("/{tail:.*}", hello)
+    async with AiohttpTestServer(app) as server, aiohttp.ClientSession() as s:
+        url = server.make_url("/").with_path(path).with_query(a="1")
         async with aresponses_mod.ResponsesMockServer() as arsps:
-            arsps.add(response=arsps.passthrough)
+            arsps.add(response=arsps.passthrough, repeat=math.inf)
+            assert await (await s.get(url)).text() == f"{path}?a=1"
             r = await s.get(url, proxy="http://proxy.test:3128")
-            assert await r.text() == "real"
+            assert await r.text() == f"{path}?a=1"
