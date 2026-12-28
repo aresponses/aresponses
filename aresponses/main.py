@@ -406,8 +406,10 @@ class Route:
         host = request.host.lower()
         hosts: tuple[str, ...] = (host,)
         if "xn--" in host:  # match "exämple.com" as well as its "xn--" wire form
-            with contextlib.suppress(UnicodeError):
-                hosts = (host, host.encode().decode("idna"))
+            with contextlib.suppress(UnicodeError, ValueError):
+                url = URL(f"http://{host}")  # yarl decodes IDNA 2008, like it encodes
+                port = f":{url.explicit_port}" if url.explicit_port else ""
+                hosts = (host, f"{url.host}{port}")
         if not any(_text_matches_pattern(self.host_pattern, h) for h in hosts):
             return False
 
@@ -606,11 +608,21 @@ class ResponsesMockServer(BaseTestServer):
         )
 
     async def _handler(self, request: BaseRequest) -> StreamResponse:
+        changes: dict[str, Any] = {}
         if _SSL_HEADER in request.headers:
-            scheme = "https" if request.headers[_SSL_HEADER] else "http"
-            clean_headers = request.headers.copy()
-            del clean_headers[_SSL_HEADER]
-            request = request.clone(scheme=scheme, headers=clean_headers)
+            changes["scheme"] = "https" if request.headers[_SSL_HEADER] else "http"
+            changes["headers"] = request.headers.copy()
+            del changes["headers"][_SSL_HEADER]
+        if request.raw_path.startswith(("http://", "https://")):  # sent via proxy=
+            # aiohttp's `host` drops the target's port here; route on the target
+            target = URL(request.raw_path, encoded=True)
+            host = target.raw_host or ""
+            host = f"[{host}]" if ":" in host else host
+            port = f":{target.explicit_port}" if target.explicit_port else ""
+            changes["host"] = f"{host}{port}"
+            changes["rel_url"] = target.relative()
+        if changes:
+            request = request.clone(**changes)
 
         expect = request.headers.get("Expect")
         if expect is not None and request.version == HttpVersion11:
@@ -873,6 +885,10 @@ class ResponsesMockServer(BaseTestServer):
         """Make non-mocked network request"""
         url = URL(f"{request.scheme}://{request.host}{request.raw_path}", encoded=True)
         strip_request_headers = _hop_by_hop_names(request.headers) | {"expect"}
+        # aresponses' own routing headers (e.g. the aioresponses drop-in's call id)
+        strip_request_headers |= {
+            k.lower() for k in request.headers if k.lower().startswith("aresponses")
+        }
         if (
             request.headers.get("Content-Encoding", "").lower()
             in _AUTO_DECOMPRESSED_ENCODINGS

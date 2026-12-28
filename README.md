@@ -231,9 +231,9 @@ few places:
 
 - A POST that gets a 307 redirect stays a POST, as HTTP requires.
 - If a redirect target isn't mocked, the error names the target.
-- Responses carry the server's `Content-Length`, `Date` and `Server` headers,
-  and `Connection: close`. Mocked `Content-Length` and `Transfer-Encoding`
-  headers are dropped; aiohttp sets the real ones.
+- Responses carry the server's `Content-Length`, `Date` and `Server` headers.
+  Mocked `Content-Length` (except on `HEAD`) and `Transfer-Encoding` headers
+  are dropped; aiohttp sets the real ones.
 - Cookies set by mocked responses land in the session's cookie jar.
 - `response.request_info.headers` includes aiohttp's default request headers,
   plus the `AResponsesIsSSL` and `AResponsesCallId` headers aresponses uses to

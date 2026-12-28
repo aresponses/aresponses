@@ -39,11 +39,16 @@ from aiohttp.web_request import BaseRequest
 from multidict import CIMultiDict, MultiDict
 from yarl import URL
 
-from aresponses.main import ResponsesMockServer
+from aresponses.main import ResponsesMockServer, _DirectTCPConnector
 
 __all__ = ["CallbackResult", "RequestCall", "aioresponses"]
 
 _CALL_HEADER = "AResponsesCallId"
+_CALL_IDS = itertools.count()  # shared, so nested mocks never reuse an id
+
+# started mocks, innermost last; one ClientSession._request wrapper serves them all
+_ACTIVE: list["aioresponses"] = []
+_original_request: Any = None
 
 RequestCall = namedtuple("RequestCall", ["args", "kwargs"])
 
@@ -60,6 +65,13 @@ def merge_params(url: URL | str, params: Any = None) -> URL:
 def normalize_url(url: URL | str) -> URL:
     url = URL(url)
     return url.with_query(sorted(url.query.items()))
+
+
+def _without_default_port(url: URL) -> URL:
+    # the Host header leaves out a default port, so "http://a:80/" arrives as "http://a/"
+    if url.explicit_port is not None and url.is_default_port():
+        return url.with_port(None)
+    return url
 
 
 class CallbackResult:
@@ -91,7 +103,8 @@ class CallbackResult:
         headers = CIMultiDict({hdrs.CONTENT_TYPE: self.content_type})
         headers.update(self.headers or {})
         # aioresponses ignores these; a real client would act on wrong ones
-        headers.popall(hdrs.CONTENT_LENGTH, None)
+        if self.method.upper() != hdrs.METH_HEAD:  # a HEAD's length is the GET's
+            headers.popall(hdrs.CONTENT_LENGTH, None)
         headers.popall(hdrs.TRANSFER_ENCODING, None)
         return web.Response(
             status=self.status,
@@ -120,7 +133,9 @@ class _Mock:
     ):
         # fragments never reach the server, so they can't take part in matching
         self.url_or_pattern = (
-            url if isinstance(url, Pattern) else normalize_url(url).with_fragment(None)
+            url
+            if isinstance(url, Pattern)
+            else _without_default_port(normalize_url(url).with_fragment(None))
         )
         self.method = method.upper()
         self.exception = (
@@ -141,8 +156,8 @@ class _Mock:
         """Count a use. Returns True when the mock is used up."""
         if isinstance(self.repeat, bool):
             return not self.repeat
-        self.repeat -= 1
-        return self.repeat <= 0
+        self.repeat -= 1  # as in aioresponses: 0 or less never runs out
+        return self.repeat == 0
 
 
 class _Raise(Exception):
@@ -157,6 +172,7 @@ class _Call(NamedTuple):
     loop: asyncio.AbstractEventLoop
     url: URL
     kwargs: dict[str, Any]
+    record: RequestCall  # the entry in `requests`
 
 
 class aioresponses:
@@ -178,7 +194,6 @@ class aioresponses:
         self._responses: list[ClientResponse] = []
         self._lock = threading.Lock()
         self._calls: dict[str, _Call] = {}
-        self._call_ids = itertools.count()
         # not uuid4: tests that patch uuid.uuid4 would see mocks use up their ids
         self._mock_ids = itertools.count()
         self._thread: threading.Thread | None = None
@@ -229,13 +244,18 @@ class aioresponses:
         except BaseException:
             self._stop_thread()
             raise
-        self._original_request = ClientSession._request
-        ClientSession._request = self._make_request_wrapper()
+        global _original_request
+        if not _ACTIVE:
+            _original_request = ClientSession._request
+            ClientSession._request = _request  # ty: ignore[invalid-assignment]
+        _ACTIVE.append(self)
 
     def stop(self) -> None:
         if self._thread is None:  # not started, or already stopped
             return
-        ClientSession._request = self._original_request
+        _ACTIVE.remove(self)
+        if not _ACTIVE:
+            ClientSession._request = _original_request
         self._run(self._server.__aexit__(None, None, None))
         self._stop_thread()
         for response in self._responses:
@@ -260,7 +280,7 @@ class aioresponses:
     async def _start_server(self) -> ResponsesMockServer:
         server = ResponsesMockServer()
         await server.__aenter__()
-        server.add(response=self._serve_once, repeat=server.INFINITY)
+        server.add(response=self._serve, repeat=server.INFINITY)
         return server
 
     @staticmethod
@@ -328,70 +348,62 @@ class aioresponses:
 
     # client side: record the call, tag it, send it for real
 
-    def _make_request_wrapper(self):
-        original = self._original_request
+    async def _request(self, session, method, str_or_url, *args, **kwargs):
+        original = _original_request
+        url = normalize_url(
+            merge_params(session._build_url(str_or_url), kwargs.get("params"))
+        )
+        if any(str(url).startswith(prefix) for prefix in self._passthrough_prefixes):
+            return await original(session, method, str_or_url, *args, **kwargs)
 
-        async def _request(session, method, str_or_url, *args, **kwargs):
-            url = normalize_url(
-                merge_params(session._build_url(str_or_url), kwargs.get("params"))
-            )
-            if any(
-                str(url).startswith(prefix) for prefix in self._passthrough_prefixes
-            ):
-                return await original(session, method, str_or_url, *args, **kwargs)
+        if session.headers:
+            kwargs["headers"] = session._prepare_headers(kwargs.get("headers"))
+        record = _request_call(method, *args, **kwargs)
+        self.requests.setdefault((method, url), []).append(record)
 
-            if session.headers:
-                kwargs["headers"] = session._prepare_headers(kwargs.get("headers"))
-            self.requests.setdefault((method, url), []).append(
-                _request_call(method, *args, **kwargs)
-            )
-
-            call_id = str(next(self._call_ids))
-            loop = asyncio.get_running_loop()
-            self._calls[call_id] = _Call(loop, url, {"allow_redirects": True, **kwargs})
-            headers = CIMultiDict(kwargs.get("headers") or {})
-            headers[_CALL_HEADER] = call_id
-            kwargs["headers"] = headers  # recorded copies above don't see this
-            try:
-                response = await original(session, method, str_or_url, *args, **kwargs)
-            except _Raise as e:
-                raise e.exception from None
-            finally:
-                del self._calls[call_id]
-            self._responses.append(response)
-            return response
-
-        return _request
+        call_id = str(next(_CALL_IDS))
+        loop = asyncio.get_running_loop()
+        kwargs_seen = {"allow_redirects": True, **kwargs}
+        self._calls[call_id] = _Call(loop, url, kwargs_seen, record)
+        headers = CIMultiDict(kwargs.get("headers") or {})
+        headers[_CALL_HEADER] = call_id
+        kwargs["headers"] = headers  # recorded copies above don't see this
+        try:
+            response = await original(session, method, str_or_url, *args, **kwargs)
+        except _Raise as e:
+            raise e.exception from None
+        finally:
+            del self._calls[call_id]
+        self._responses.append(response)
+        return response
 
     # server side (runs on the aresponses thread)
-
-    async def _serve_once(self, request: BaseRequest) -> web.StreamResponse:
-        response = await self._serve(request)
-        # aioresponses keeps no connections; a pooled one would outlive the mock
-        # and break the session's next request
-        response.force_close()
-        return response
 
     async def _serve(self, request: BaseRequest) -> web.StreamResponse:
         call_id = request.headers.get(_CALL_HEADER)
         if call_id is None:  # a `passthrough` prefix
-            return await self._passthrough(request)
+            return await self._server.passthrough(request)
         call = self._calls.get(call_id)
         if call is None:  # the client gave up (say its upload failed) and left
             error = ClientConnectionError(f"aresponses: request {call_id} abandoned")
             return self._server._client_error_response(error)
 
         body = await request.read()  # like a real server, take the upload first
+        if hasattr(call.record.kwargs.get("data"), "__aiter__"):
+            call.record.kwargs["data"] = body  # aioresponses records what was sent
         url = normalize_url(
             # rel_url, not raw_path: through a proxy= the target is the whole URL
             URL(f"{request.scheme}://{request.host}{request.rel_url}", encoded=True)
         )
-        if url == call.url.with_fragment(None):  # not a redirect
-            url = call.url  # callbacks see the fragment, which never reaches us
-        mock = self._take(request.method, url.with_fragment(None))
+        if url == _without_default_port(call.url.with_fragment(None)):  # no redirect
+            url = call.url  # callbacks see the URL as given, fragment and all
+        mock = self._take(
+            request.method, _without_default_port(url.with_fragment(None))
+        )
         if mock is None:
             if self.passthrough_unmatched:
-                return await self._passthrough(request)
+                # the core strips the call id; the body read above is kept
+                return await self._server.passthrough(request)
             error = ClientConnectionError(f"Connection refused: {request.method} {url}")
             return self._server._client_error_response(error)
 
@@ -427,11 +439,6 @@ class aioresponses:
                         del self._matches[key]
                     return mock
         return None
-
-    async def _passthrough(self, request: BaseRequest) -> web.StreamResponse:
-        headers = request.headers.copy()
-        headers.popall(_CALL_HEADER, None)
-        return await self._server.passthrough(request.clone(headers=headers))
 
     # assertions
 
@@ -498,6 +505,13 @@ class aioresponses:
     def assert_called_once_with(self, *args: Any, **kwargs: Any) -> None:
         self.assert_called_once()
         self.assert_called_with(*args, **kwargs)
+
+
+async def _request(session, method, str_or_url, *args, **kwargs):
+    """`ClientSession._request` while a mock is started: the innermost one handles it."""
+    if isinstance(session.connector, _DirectTCPConnector):  # aresponses' passthrough
+        return await _original_request(session, method, str_or_url, *args, **kwargs)
+    return await _ACTIVE[-1]._request(session, method, str_or_url, *args, **kwargs)
 
 
 def _request_call(

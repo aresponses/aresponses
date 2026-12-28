@@ -21,6 +21,7 @@ import pytest
 import pytest_socket
 from aiohttp import web
 from aiohttp.test_utils import TestServer
+from yarl import URL
 
 import aresponses.aioresponses as dropin
 from aresponses.aioresponses import CallbackResult, aioresponses
@@ -200,6 +201,78 @@ async def test_proxied_request_matches():
 
 
 @pytest.mark.asyncio
+async def test_proxied_request_to_another_port_matches():
+    with aioresponses() as m:
+        m.get("http://api.test:8080/x", body="ok")
+        async with aiohttp.ClientSession() as s:
+            r = await s.get("http://api.test:8080/x", proxy="http://proxy.test:3128")
+            assert await r.text() == "ok"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("url", ["http://api.test:80/x", "https://api.test:443/x"])
+async def test_mock_url_with_its_default_port_matches(url):
+    with aioresponses() as m:
+        m.get(url, body="ok")
+        async with aiohttp.ClientSession() as s:
+            assert await (await s.get(url)).text() == "ok"
+        m.assert_called_once_with(url)
+
+
+@pytest.mark.asyncio
+async def test_repeat_zero_never_runs_out():
+    with aioresponses() as m:
+        m.get("http://api.test/", body="ok", repeat=0)
+        async with aiohttp.ClientSession() as s:
+            for _ in range(3):
+                assert await (await s.get("http://api.test/")).text() == "ok"
+
+
+@pytest.mark.asyncio
+async def test_head_mock_keeps_its_content_length():
+    with aioresponses() as m:
+        m.head("http://api.test/file", headers={"Content-Length": "1234"})
+        async with aiohttp.ClientSession() as s:
+            r = await s.head("http://api.test/file")
+            assert r.headers["Content-Length"] == "1234"
+
+
+@pytest.mark.asyncio
+async def test_async_generator_upload_is_recorded_as_sent():
+    async def chunks():
+        yield b"a"
+        yield b"b"
+
+    with aioresponses() as m:
+        m.post("http://api.test/")
+        async with aiohttp.ClientSession() as s:
+            await s.post("http://api.test/", data=chunks())
+        m.assert_called_with("http://api.test/", "POST", data=b"ab")
+
+
+@pytest.mark.asyncio
+async def test_mocks_nest_and_stop_in_any_order():
+    outer, inner = aioresponses(), aioresponses()
+    outer.start()
+    try:
+        outer.get("http://api.test/a", body="outer")
+        async with aiohttp.ClientSession() as s:
+            assert await (await s.get("http://api.test/a")).text() == "outer"
+            inner.start()
+            inner.get("http://api.test/b", body="inner")
+            inner.get("http://api.test/c", body="inner again")
+            assert await (await s.get("http://api.test/b")).text() == "inner"
+            assert list(outer.requests) == [("GET", URL("http://api.test/a"))]
+            assert list(inner.requests) == [("GET", URL("http://api.test/b"))]
+            outer.stop()  # first in, first out: the inner mock still answers
+            assert await (await s.get("http://api.test/c")).text() == "inner again"
+    finally:
+        outer.stop()
+        inner.stop()
+    assert aiohttp.ClientSession._request is not dropin._request
+
+
+@pytest.mark.asyncio
 async def test_redirect_and_raise_for_status_are_real():
     with aioresponses() as m:
         m.get("http://api.test/old", status=302, headers={"Location": "/new"})
@@ -363,6 +436,70 @@ async def test_abandoned_request_never_passes_through():
             async with aiohttp.ClientSession() as s:
                 with pytest.raises(aiohttp.ClientConnectionError, match="abandoned"):
                     await s.get(url, headers={dropin._CALL_HEADER: "gone"})
+
+
+@pytest.mark.asyncio
+async def test_passthrough_unmatched_forwards_the_request_as_sent():
+    seen = []
+
+    async def real(request):
+        seen.append((request.method, await request.read(), dict(request.headers)))
+        return web.Response(text="real")
+
+    app = web.Application()
+    app.router.add_post("/", real)
+    async with TestServer(app) as server:
+        url = str(server.make_url("/"))
+        with aioresponses(passthrough_unmatched=True) as m:
+            async with aiohttp.ClientSession() as s:
+                assert await (await s.post(url, data=b"body")).text() == "real"
+            m.assert_called_once()
+    method, body, headers = seen[0]
+    assert (method, body) == ("POST", b"body")
+    assert not [k for k in headers if k.lower().startswith("aresponses")]
+
+
+@pytest.mark.asyncio
+async def test_passthrough_keeps_https(monkeypatch):
+    schemes = []
+
+    async def spy(self, request):
+        schemes.append(request.scheme)
+        return web.Response(text="spy")
+
+    monkeypatch.setattr(dropin.ResponsesMockServer, "passthrough", spy)
+    with aioresponses(
+        passthrough=["https://secure.test/x"], passthrough_unmatched=True
+    ):
+        async with aiohttp.ClientSession() as s:
+            await s.get("https://secure.test/x")  # a prefix
+            await s.get("https://secure.test/y")  # unmatched
+    assert schemes == ["https", "https"]
+
+
+@pytest.mark.asyncio
+async def test_streamed_passthrough_leaves_the_session_usable():
+    async def stream(request):
+        response = web.StreamResponse()  # no Content-Length: sent chunked
+        await response.prepare(request)
+        await response.write(b"ab")
+        return response
+
+    async def post(request):
+        return web.Response(text="posted")
+
+    app = web.Application()
+    app.router.add_get("/stream", stream)
+    app.router.add_post("/post", post)
+    async with TestServer(app) as server:
+        with aioresponses(passthrough=[str(server.make_url("/"))]):
+            async with aiohttp.ClientSession() as s:
+                for _ in range(3):  # POSTs aren't retried on a dead pooled connection
+                    assert (
+                        await (await s.get(server.make_url("/stream"))).read() == b"ab"
+                    )
+                    r = await s.post(server.make_url("/post"))
+                    assert await r.text() == "posted"
 
 
 def test_outlives_the_event_loop():

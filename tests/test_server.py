@@ -1760,6 +1760,7 @@ async def test_nested_mock_gets_its_own_connections():
         ("xn--exmple-cua.com", "http://exämple.com/"),
         (re.compile(r".*\.exämple\.com"), "http://api.exämple.com/"),
         ("exämple.com:8080", "http://exämple.com:8080/"),
+        ("straße.de", "http://straße.de/"),  # IDNA 2008, unlike Python's codec
     ],
 )
 async def test_non_ascii_hosts_match(aresponses, pattern, url):
@@ -1797,3 +1798,21 @@ async def test_passthrough_streams_a_response_without_a_length():
                 release.set()
                 assert await response.read() == b"data: second\n\n"
             assert response.headers["Content-Type"] == "text/event-stream"
+
+
+@pytest.mark.asyncio
+async def test_proxied_request_routes_on_its_target(aresponses):
+    aresponses.add("api.test:8080", "/x", "get", "mock")
+    async with aiohttp.ClientSession() as session:
+        r = await session.get("http://api.test:8080/x", proxy="http://proxy.test:3128")
+        assert await r.text() == "mock"
+
+
+@pytest.mark.asyncio
+async def test_proxied_request_passes_through_to_its_target():
+    async with AiohttpTestServer(_real_app()) as server, aiohttp.ClientSession() as s:
+        url = server.make_url("/hello")
+        async with aresponses_mod.ResponsesMockServer() as arsps:
+            arsps.add(response=arsps.passthrough)
+            r = await s.get(url, proxy="http://proxy.test:3128")
+            assert await r.text() == "real"
