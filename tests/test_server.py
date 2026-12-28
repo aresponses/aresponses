@@ -1839,3 +1839,46 @@ async def test_pytest_outcome_in_a_handler_reaches_the_test(aresponses, outcome)
     async with aiohttp.ClientSession() as session:
         with pytest.raises(outcome.Exception, match="asked for the wrong page"):
             await session.get("http://api.test/items")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stage", ["accept", "client_connect"])
+async def test_cancel_during_connect_does_not_leak_sockets(monkeypatch, stage):
+    """Cancelling a request during _connect must close both socketpair ends."""
+    async with aresponses_mod.ResponsesMockServer() as arsps:
+        arsps.add("api.test", "/", "get", "ok", repeat=math.inf)
+        loop = asyncio.get_running_loop()
+        entered = asyncio.Event()
+        release = asyncio.Event()
+
+        if stage == "accept":
+            orig = loop.connect_accepted_socket
+
+            async def slow(*args, **kwargs):
+                entered.set()
+                await release.wait()
+                return await orig(*args, **kwargs)
+
+            monkeypatch.setattr(loop, "connect_accepted_socket", slow)
+        else:
+            orig = loop.create_connection
+
+            async def slow(*args, **kwargs):
+                entered.set()
+                await release.wait()
+                return await orig(*args, **kwargs)
+
+            monkeypatch.setattr(loop, "create_connection", slow)
+
+        async with aiohttp.ClientSession() as session:
+            task = asyncio.create_task(session.get("http://api.test/"))
+            await entered.wait()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            release.set()
+            await asyncio.sleep(0)
+
+        monkeypatch.undo()
+        async with aiohttp.ClientSession() as session:
+            assert await (await session.get("http://api.test/")).text() == "ok"

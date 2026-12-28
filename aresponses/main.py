@@ -565,13 +565,50 @@ class ResponsesMockServer(BaseTestServer):
         server = runner.server
         assert server is not None
         ours, theirs = socket.socketpair()
-        accept = loop.connect_accepted_socket(server, theirs)
-        # the client may run on another loop (the aioresponses drop-in does)
-        await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(accept, loop))
-        _, proto = await connector._loop.create_connection(
-            connector._factory, sock=ours
-        )
-        return proto
+        started = False
+        server_transport: asyncio.BaseTransport | None = None
+
+        async def _accept() -> asyncio.BaseTransport:
+            nonlocal started
+            started = True
+            try:
+                transport, _ = await loop.connect_accepted_socket(server, theirs)
+                return transport
+            except BaseException:
+                theirs.close()
+                raise
+
+        try:
+            # the client may run on another loop (the aioresponses drop-in does)
+            try:
+                accept_fut = asyncio.run_coroutine_threadsafe(_accept(), loop)
+            except BaseException:
+                theirs.close()
+                raise
+            try:
+                server_transport = await asyncio.wrap_future(accept_fut)
+            except BaseException:
+                accept_fut.cancel()
+
+                def _cleanup(fut: Any) -> None:
+                    if not started:
+                        theirs.close()
+                    elif not fut.cancelled() and fut.exception() is None:
+                        with contextlib.suppress(RuntimeError):
+                            loop.call_soon_threadsafe(fut.result().close)
+
+                accept_fut.add_done_callback(_cleanup)
+                raise
+            _, proto = await connector._loop.create_connection(
+                connector._factory, sock=ours
+            )
+            return proto
+        except BaseException:
+            ours.close()
+            if server_transport is not None:
+                with contextlib.suppress(RuntimeError):
+                    loop.call_soon_threadsafe(server_transport.close)
+            raise
 
     def clear(self) -> None:
         """Reset all routes, history, and recorded errors."""
