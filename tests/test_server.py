@@ -1983,3 +1983,15 @@ async def test_build_client_middlewares_restored_after_exit():
                 with pytest.raises(OSError, match="middleware-own-error"):
                     await session.get("http://api.test/ok")
     assert getattr(aiohttp.client, "build_client_middlewares", None) is orig
+
+
+@pytest.mark.asyncio
+async def test_unknown_request_charset_falls_back_to_utf8(aresponses):
+    aresponses.add("api.test", "/bin", "post", "ok", body_pattern="expected")
+    async with aiohttp.ClientSession() as session:
+        with pytest.raises(UnmatchedRequestError, match="Received body"):
+            await session.post(
+                "http://api.test/bin",
+                data=b"actual-\xff",
+                headers={"Content-Type": "text/plain; charset=not-a-real-charset"},
+            )

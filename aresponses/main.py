@@ -524,7 +524,10 @@ def _describe(request: BaseRequest) -> str:
 
 
 def _decode(request: BaseRequest, body: bytes) -> str:
-    return body.decode(request.charset or "utf-8", "replace")
+    try:
+        return body.decode(request.charset or "utf-8", "replace")
+    except LookupError:
+        return body.decode("utf-8", "replace")
 
 
 class ResponsesMockServer(BaseTestServer):
