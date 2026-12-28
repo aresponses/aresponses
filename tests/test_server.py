@@ -1809,6 +1809,17 @@ async def test_proxied_request_routes_on_its_target(aresponses):
 
 
 @pytest.mark.asyncio
+async def test_proxied_request_with_empty_path_routes_as_root(aresponses):
+    aresponses.add("api.test", "/", "get", "root")
+    aresponses.add("api.test", "/?a=1", "get", "root-qs")
+    async with aiohttp.ClientSession() as session:
+        r = await session.get("http://api.test", proxy="http://proxy.test:3128")
+        assert await r.text() == "root"
+        r = await session.get("http://api.test?a=1", proxy="http://proxy.test:3128")
+        assert await r.text() == "root-qs"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("path", ["/hello", "//hello"])
 async def test_proxied_request_passes_through_to_its_target(path):
     async def hello(request):

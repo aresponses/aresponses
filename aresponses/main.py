@@ -666,11 +666,18 @@ class ResponsesMockServer(BaseTestServer):
         if request.raw_path.startswith(("http://", "https://")):  # sent via proxy=
             # aiohttp's `host` drops the target's port here; route on the target
             target = URL(request.raw_path, encoded=True)
-            host = target.raw_host or ""
+            host = (target.raw_host or "").rstrip(".")
             host = f"[{host}]" if ":" in host else host
-            port = f":{target.explicit_port}" if target.explicit_port else ""
+            port = (
+                f":{target.explicit_port}"
+                if target.explicit_port and not target.is_default_port()
+                else ""
+            )
             changes["host"] = f"{host}{port}"
-            changes["rel_url"] = target.relative()
+            rel_url = target.relative()
+            if not rel_url.raw_path:
+                rel_url = rel_url.with_path("/")
+            changes["rel_url"] = rel_url
         if changes:
             request = request.clone(**changes)
 
