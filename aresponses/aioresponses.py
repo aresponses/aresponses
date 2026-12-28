@@ -98,12 +98,12 @@ class CallbackResult:
         self.headers = headers
         self.reason = reason
 
-    def render(self) -> web.Response:
+    def render(self, *, head: bool = False) -> web.Response:
         body = json.dumps(self.payload) if self.payload is not None else self.body
         headers = CIMultiDict({hdrs.CONTENT_TYPE: self.content_type})
         headers.update(self.headers or {})
         # aioresponses ignores these; a real client would act on wrong ones
-        if self.method.upper() != hdrs.METH_HEAD:  # a HEAD's length is the GET's
+        if not head:  # a HEAD's length is the GET's
             headers.popall(hdrs.CONTENT_LENGTH, None)
         headers.popall(hdrs.TRANSFER_ENCODING, None)
         return web.Response(
@@ -392,8 +392,10 @@ class aioresponses:
         if hasattr(call.record.kwargs.get("data"), "__aiter__"):
             call.record.kwargs["data"] = body  # aioresponses records what was sent
         url = normalize_url(
-            # rel_url, not raw_path: through a proxy= the target is the whole URL
-            URL(f"{request.scheme}://{request.host}{request.rel_url}", encoded=True)
+            URL(
+                f"{request.scheme}://{request.host}{request.rel_url.raw_path_qs}",
+                encoded=True,
+            )
         )
         if url == _without_default_port(call.url.with_fragment(None)):  # no redirect
             url = call.url  # callbacks see the URL as given, fragment and all
@@ -429,7 +431,7 @@ class aioresponses:
                 f: getattr(result, f) for f in _RESULT_FIELDS if hasattr(result, f)
             }
             result = CallbackResult(**fields)
-        return result.render()
+        return result.render(head=request.method == hdrs.METH_HEAD)
 
     def _take(self, method: str, url: URL) -> _Mock | None:
         with self._lock:

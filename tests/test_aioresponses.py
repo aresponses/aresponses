@@ -230,11 +230,27 @@ async def test_repeat_zero_never_runs_out():
 
 @pytest.mark.asyncio
 async def test_head_mock_keeps_its_content_length():
+    def callback(url, **kwargs):
+        return CallbackResult(headers={"Content-Length": "77"})
+
     with aioresponses() as m:
         m.head("http://api.test/file", headers={"Content-Length": "1234"})
+        m.head("http://api.test/other", callback=callback)
         async with aiohttp.ClientSession() as s:
             r = await s.head("http://api.test/file")
             assert r.headers["Content-Length"] == "1234"
+            r = await s.head("http://api.test/other")
+            assert r.headers["Content-Length"] == "77"
+
+
+@pytest.mark.asyncio
+async def test_path_starting_with_two_slashes_matches():
+    with aioresponses() as m:
+        m.get("http://api.test//x?a=1", body="ok", repeat=True)
+        async with aiohttp.ClientSession() as s:
+            assert await (await s.get("http://api.test//x?a=1")).text() == "ok"
+            r = await s.get("http://api.test//x?a=1", proxy="http://proxy.test:3128")
+            assert await r.text() == "ok"
 
 
 @pytest.mark.asyncio
