@@ -1823,3 +1823,19 @@ async def test_proxied_request_passes_through_to_its_target(path):
             assert await (await s.get(url)).text() == f"{path}?a=1"
             r = await s.get(url, proxy="http://proxy.test:3128")
             assert await r.text() == f"{path}?a=1"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", [pytest.fail, pytest.skip])
+async def test_pytest_outcome_in_a_handler_reaches_the_test(aresponses, outcome):
+    """pytest.fail/skip aren't Exceptions; they must still reach the test, not be
+    swallowed (aiohttp 3.10+ then retried the request into the next route)."""
+
+    def handler(request):
+        outcome("asked for the wrong page")
+
+    aresponses.add("api.test", "/items", "get", handler)
+    aresponses.add("api.test", "/items", "get", "what a retry would get")
+    async with aiohttp.ClientSession() as session:
+        with pytest.raises(outcome.Exception, match="asked for the wrong page"):
+            await session.get("http://api.test/items")

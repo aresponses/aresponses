@@ -92,11 +92,22 @@ _POOL_IDS = itertools.count()
 class _PropagatedError(Exception):
     """Bypasses aiohttp's retry/OSError wrapping until unwrapped at _request."""
 
-    def __init__(self, error: Exception) -> None:
+    def __init__(self, error: BaseException) -> None:
         self.error = error
 
 
-def _needs_propagation_wrapper(error: Exception) -> bool:
+def _raise_if_not_the_mocks(error: BaseException) -> None:
+    """Re-raise what must not be handed to the client: Ctrl-C, exit, and the
+    cancellation of the server's own task. pytest.fail/skip and the like are
+    BaseExceptions too, but belong to the test that made the request."""
+    if isinstance(error, (KeyboardInterrupt, SystemExit)):
+        raise error
+    task = asyncio.current_task()
+    if isinstance(error, asyncio.CancelledError) and task and task.cancelling():
+        raise error
+
+
+def _needs_propagation_wrapper(error: BaseException) -> bool:
     if isinstance(error, ServerDisconnectedError):
         return True
     if isinstance(error, ClientConnectorError):
@@ -229,7 +240,7 @@ def _install_patches() -> _AiohttpOriginals:
             if not middlewares:
                 return orig_build_middlewares(handler, middlewares)
 
-            propagated: list[Exception] = []
+            propagated: list[BaseException] = []
 
             async def _unwrap_handler(req):
                 try:
@@ -537,7 +548,7 @@ class ResponsesMockServer(BaseTestServer):
         self._unmatched_requests: list[BaseRequest] = []
         self._first_unordered_route: Route | None = None
         self._history: list[RoutingLog] = []
-        self._client_errors: dict[str, Exception] = {}
+        self._client_errors: dict[str, BaseException] = {}
         self._passthrough_session: ClientSession | None = None
         self._originals: _AiohttpOriginals | None = None
         self._entered = False
@@ -634,7 +645,7 @@ class ResponsesMockServer(BaseTestServer):
                 raise web.HTTPExpectationFailed(text=f"Unknown Expect: {expect}")
 
         route = response = None
-        error: Exception | None = None
+        error: BaseException | None = None
         try:
             found, body_mismatch = await self._find_route(request)
             if found is None:
@@ -644,7 +655,8 @@ class ResponsesMockServer(BaseTestServer):
                 response = await self._prepare_response(request, spec)
         except web.HTTPException as http_exc:
             response = http_exc
-        except Exception as e:  # noqa: BLE001 - re-raised in the client
+        except BaseException as e:  # noqa: BLE001 - re-raised in the client
+            _raise_if_not_the_mocks(e)
             # a bug in the mock (or simulated failure): raise it in the test
             logger.warning("aresponses: mock handler raised %r", e)
             error = e
@@ -689,7 +701,7 @@ class ResponsesMockServer(BaseTestServer):
         logger.warning(message)
         return UnmatchedRequestError(message)
 
-    def _client_error_response(self, error: Exception) -> web.Response:
+    def _client_error_response(self, error: BaseException) -> web.Response:
         """A response the patched client turns back into `error`."""
         error_id = str(next(_CLIENT_ERROR_IDS))
         self._client_errors[error_id] = error
