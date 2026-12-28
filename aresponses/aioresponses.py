@@ -40,6 +40,7 @@ from multidict import CIMultiDict, MultiDict
 from yarl import URL
 
 from aresponses.main import (
+    _ACTIVE_SERVERS,
     ResponsesMockServer,
     _DirectTCPConnector,
     _raise_if_not_the_mocks,
@@ -52,6 +53,7 @@ _CALL_IDS = itertools.count()  # shared, so nested mocks never reuse an id
 
 # started mocks, innermost last; one ClientSession._request wrapper serves them all
 _ACTIVE: list["aioresponses"] = []
+_ACTIVE_LOCK = threading.Lock()
 _original_request: Any = None
 
 RequestCall = namedtuple("RequestCall", ["args", "kwargs"])
@@ -250,20 +252,25 @@ class aioresponses:
             self._stop_thread()
             raise
         global _original_request
-        if not _ACTIVE:
-            _original_request = ClientSession._request
-            ClientSession._request = _request  # ty: ignore[invalid-assignment]
-        _ACTIVE.append(self)
+        with _ACTIVE_LOCK:
+            if not _ACTIVE:
+                _original_request = ClientSession._request
+                ClientSession._request = _request  # ty: ignore[invalid-assignment]
+            _ACTIVE.append(self)
 
     def stop(self) -> None:
         if self._thread is None:  # not started, or already stopped
             return
-        _ACTIVE.remove(self)
-        if not _ACTIVE:
-            ClientSession._request = _original_request
+        with _ACTIVE_LOCK:
+            if self in _ACTIVE:
+                _ACTIVE.remove(self)
+            if not _ACTIVE:
+                ClientSession._request = _original_request
         self._run(self._server.__aexit__(None, None, None))
         self._stop_thread()
-        for response in self._responses:
+        with self._lock:
+            responses = list(self._responses)
+        for response in responses:
             response.close()
         self.clear()
 
@@ -275,8 +282,8 @@ class aioresponses:
         self._thread = None
 
     def clear(self) -> None:
-        self._responses.clear()
         with self._lock:
+            self._responses.clear()
             self._matches.clear()
 
     def _run(self, coro):
@@ -372,12 +379,12 @@ class aioresponses:
         if session.headers:
             kwargs["headers"] = session._prepare_headers(kwargs.get("headers"))
         record = _request_call(method, *args, **kwargs)
-        self.requests.setdefault((method, url), []).append(record)
-
         call_id = str(next(_CALL_IDS))
         loop = asyncio.get_running_loop()
         kwargs_seen = {"allow_redirects": True, **kwargs}
-        self._calls[call_id] = _Call(loop, url, kwargs_seen, record)
+        with self._lock:
+            self.requests.setdefault((method, url), []).append(record)
+            self._calls[call_id] = _Call(loop, url, kwargs_seen, record)
         headers = CIMultiDict(kwargs.get("headers") or {})
         headers[_CALL_HEADER] = call_id
         kwargs["headers"] = headers  # recorded copies above don't see this
@@ -386,8 +393,10 @@ class aioresponses:
         except _Raise as e:
             raise e.exception from None
         finally:
-            del self._calls[call_id]
-        self._responses.append(response)
+            with self._lock:
+                self._calls.pop(call_id, None)
+        with self._lock:
+            self._responses.append(response)
         return response
 
     # server side (runs on the aresponses thread)
@@ -396,7 +405,8 @@ class aioresponses:
         call_id = request.headers.get(_CALL_HEADER)
         call: _Call | None = None
         if call_id is not None:
-            call = self._calls.get(call_id)
+            with self._lock:
+                call = self._calls.get(call_id)
             if call is None:  # the client gave up (say its upload failed) and left
                 error = ClientConnectionError(
                     f"aresponses: request {call_id} abandoned"
@@ -538,7 +548,14 @@ async def _request(session, method, str_or_url, *args, **kwargs):
     """`ClientSession._request` while a mock is started: the innermost one handles it."""
     if isinstance(session.connector, _DirectTCPConnector):  # aresponses' passthrough
         return await _original_request(session, method, str_or_url, *args, **kwargs)
-    return await _ACTIVE[-1]._request(session, method, str_or_url, *args, **kwargs)
+    active = _ACTIVE[-1] if _ACTIVE else None
+    if (
+        active is None
+        or not _ACTIVE_SERVERS
+        or _ACTIVE_SERVERS[-1] is not active._server
+    ):
+        return await _original_request(session, method, str_or_url, *args, **kwargs)
+    return await active._request(session, method, str_or_url, *args, **kwargs)
 
 
 def _request_call(

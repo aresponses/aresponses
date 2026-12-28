@@ -7,6 +7,7 @@ import logging
 import math
 import re
 import socket
+import threading
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from copy import copy, deepcopy
 from dataclasses import dataclass
@@ -145,6 +146,7 @@ class _AiohttpOriginals:
 
 _ACTIVE_SERVERS: list["ResponsesMockServer"] = []
 _ORIGINALS: _AiohttpOriginals | None = None
+_PATCH_LOCK = threading.Lock()
 
 
 def _install_patches() -> _AiohttpOriginals:
@@ -205,7 +207,7 @@ def _install_patches() -> _AiohttpOriginals:
         response = await orig_start(_self, connection)
         error_id = _self.headers.get(_CLIENT_ERROR_HEADER)
         if error_id is not None:
-            for server in reversed(_ACTIVE_SERVERS):
+            for server in reversed(list(_ACTIVE_SERVERS)):
                 error = server._client_errors.pop(error_id, None)
                 if error is not None:
                     _self.close()
@@ -964,16 +966,18 @@ class ResponsesMockServer(BaseTestServer):
             await self.close()
             raise
 
-        _ACTIVE_SERVERS.append(self)
-        self._originals = _install_patches()
+        with _PATCH_LOCK:
+            _ACTIVE_SERVERS.append(self)
+            self._originals = _install_patches()
 
         return self
 
     async def __aexit__(self, exc_type, exc_value, traceback) -> None:
-        if self in _ACTIVE_SERVERS:
-            _ACTIVE_SERVERS.remove(self)
-        if not _ACTIVE_SERVERS:
-            _uninstall_patches()
+        with _PATCH_LOCK:
+            if self in _ACTIVE_SERVERS:
+                _ACTIVE_SERVERS.remove(self)
+            if not _ACTIVE_SERVERS:
+                _uninstall_patches()
 
         self._client_errors.clear()
 
