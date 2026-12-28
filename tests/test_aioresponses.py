@@ -376,7 +376,12 @@ def test_outlives_the_event_loop():
             async with aiohttp.ClientSession() as s:
                 return await (await s.get("http://api.test/")).text()
 
-        assert asyncio.run(fetch()) == "sync"
+        # not asyncio.run: it would drop (unclosed) the loop pytest-asyncio 0.23 parks
+        loop = asyncio.new_event_loop()
+        try:
+            assert loop.run_until_complete(fetch()) == "sync"
+        finally:
+            loop.close()
     finally:
         m.stop()
 
