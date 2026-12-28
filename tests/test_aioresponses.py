@@ -616,6 +616,65 @@ async def test_passthrough_redirect_does_not_leak_to_network():
 
 
 @pytest.mark.asyncio
+async def test_passthrough_redirect_to_mocked_callback_runs_callback():
+    loop = asyncio.get_running_loop()
+
+    async def cb(url, **kwargs):
+        assert asyncio.get_running_loop() is loop
+        return CallbackResult(body=f"cb:{url.path}")
+
+    async def redir(request):
+        raise web.HTTPFound(location="http://mocked.test/after-redirect")
+
+    app = web.Application()
+    app.router.add_get("/start", redir)
+    async with TestServer(app) as srv:
+        start_url = str(srv.make_url("/start"))
+        with aioresponses(passthrough=[start_url]) as m:
+            m.get("http://mocked.test/after-redirect", callback=cb)
+            async with aiohttp.ClientSession() as s:
+                assert await (await s.get(start_url)).text() == "cb:/after-redirect"
+
+
+@pytest.mark.asyncio
+async def test_method_and_port_mismatches_do_not_match():
+    with aioresponses() as m:
+        m.get("http://api.test:8080/x", body="ok", repeat=True)
+        async with aiohttp.ClientSession() as s:
+            assert await (await s.get("http://api.test:8080/x")).text() == "ok"
+            with pytest.raises(
+                aiohttp.ClientConnectionError, match="Connection refused"
+            ):
+                await s.post("http://api.test:8080/x")
+            with pytest.raises(
+                aiohttp.ClientConnectionError, match="Connection refused"
+            ):
+                await s.get("http://api.test:8081/x")
+            with pytest.raises(
+                aiohttp.ClientConnectionError, match="Connection refused"
+            ):
+                await s.get("http://api.test/x")
+
+
+def test_response_class_raises_not_implemented():
+    with aioresponses() as m:
+        with pytest.raises(NotImplementedError, match="response_class"):
+            m.get("http://api.test/", response_class=object)
+
+
+@pytest.mark.asyncio
+async def test_get_does_not_add_default_data_kwarg():
+    with aioresponses() as m:
+        m.get("http://api.test/", body="ok")
+        m.post("http://api.test/", body="ok")
+        async with aiohttp.ClientSession() as s:
+            await s.get("http://api.test/")
+            await s.post("http://api.test/")
+        assert "data" not in m.requests[("GET", URL("http://api.test/"))][0].kwargs
+        assert m.requests[("POST", URL("http://api.test/"))][0].kwargs["data"] is None
+
+
+@pytest.mark.asyncio
 async def test_mock_redirect_to_passthrough_succeeds():
     """A mocked URL redirecting to a passthrough prefix reaches the upstream
     without leaking aresponses headers."""

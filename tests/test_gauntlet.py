@@ -2,9 +2,12 @@
 
 import asyncio
 import concurrent.futures
+import gzip
 import os
 import random
 import time
+import zlib
+from dataclasses import dataclass
 
 import aiohttp
 import pytest
@@ -13,11 +16,23 @@ from aiohttp.test_utils import TestServer
 from aiohttp.tracing import Trace
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
+from hypothesis.stateful import (
+    RuleBasedStateMachine,
+    invariant,
+    rule,
+    run_state_machine_as_test,
+)
 from yarl import URL
 
 import aresponses.aioresponses as dropin
 import aresponses.main as main_mod
-from aresponses import ResponsesMockServer
+from aresponses import (
+    NoRouteFoundError,
+    ResponsesMockServer,
+    UnmatchedRequestError,
+    UnorderedRouteCallError,
+    UnusedRouteError,
+)
 from aresponses.aioresponses import CallbackResult, aioresponses
 
 # --- Strategies for URL/route property tests ---
@@ -845,3 +860,510 @@ async def test_stress_exit_dropin_while_callback_in_flight():
         t.cancel()
         with pytest.raises((asyncio.CancelledError, aiohttp.ClientError)):
             await t
+
+
+# --- 5. Stateful Hypothesis machines ---
+
+
+@dataclass
+class _CoreModelRoute:
+    path: str
+    method: str
+    body: str
+    remaining: float
+    calls: int = 0
+
+
+class _CoreMockStateMachine(RuleBasedStateMachine):
+    def __init__(self) -> None:
+        super().__init__()
+        self.loop = asyncio.new_event_loop()
+        self.server = ResponsesMockServer()
+        self.loop.run_until_complete(self.server.__aenter__())
+        self.session = self.loop.run_until_complete(self._make_session())
+        self.routes: list[_CoreModelRoute] = []
+        self.unmatched_count = 0
+        self.unordered = False
+        self.history_count = 0
+
+    async def _make_session(self) -> aiohttp.ClientSession:
+        return aiohttp.ClientSession()
+
+    def teardown(self) -> None:
+        try:
+            self.loop.run_until_complete(self.session.close())
+            self.loop.run_until_complete(self.server.__aexit__(None, None, None))
+        finally:
+            self.loop.close()
+
+    @rule(
+        path=st.sampled_from(["/a", "/b", "/a?x=1"]),
+        method=st.sampled_from(["get", "post"]),
+        repeat=st.sampled_from([1, 2, float("inf")]),
+        body=st.sampled_from(["r1", "r2"]),
+    )
+    def add_route(self, path: str, method: str, repeat: float, body: str) -> None:
+        self.server.add("api.test", path, method, body, repeat=repeat)
+        self.routes.append(
+            _CoreModelRoute(path=path, method=method, body=body, remaining=repeat)
+        )
+
+    @rule(
+        path=st.sampled_from(["/a", "/b", "/a?x=1", "/miss"]),
+        method=st.sampled_from(["get", "post"]),
+    )
+    def send_request(self, path: str, method: str) -> None:
+        matched_idx = None
+        for idx, r in enumerate(self.routes):
+            if r.method != method:
+                continue
+            target = path if "?" in r.path else path.split("?", 1)[0]
+            if r.path == target:
+                matched_idx = idx
+                break
+
+        async def do_req() -> tuple[int, str]:
+            async with self.session.request(method, f"http://api.test{path}") as resp:
+                return resp.status, await resp.text()
+
+        self.history_count += 1
+        if matched_idx is None:
+            self.unmatched_count += 1
+            with pytest.raises(UnmatchedRequestError, match="no route matched"):
+                self.loop.run_until_complete(do_req())
+        else:
+            r = self.routes[matched_idx]
+            if not self.unordered and any(
+                prev.remaining != float("inf") for prev in self.routes[:matched_idx]
+            ):
+                self.unordered = True
+            r.calls += 1
+            r.remaining -= 1
+            if r.remaining <= 0:
+                del self.routes[matched_idx]
+            status, text = self.loop.run_until_complete(do_req())
+            assert (status, text) == (200, r.body)
+
+    @rule()
+    def clear_mock(self) -> None:
+        self.server.clear()
+        self.routes.clear()
+        self.unmatched_count = 0
+        self.unordered = False
+        self.history_count = 0
+
+    @invariant()
+    def check_model(self) -> None:
+        assert len(self.server.history) == self.history_count
+        if self.unmatched_count > 0:
+            with pytest.raises(NoRouteFoundError, match="No match found"):
+                self.server.assert_all_requests_matched()
+        else:
+            self.server.assert_all_requests_matched()
+        if self.unordered:
+            with pytest.raises(UnorderedRouteCallError, match="out of order"):
+                self.server.assert_called_in_order()
+        else:
+            self.server.assert_called_in_order()
+        has_unused = any(
+            not (r.remaining == float("inf") and r.calls > 0) for r in self.routes
+        )
+        if has_unused:
+            with pytest.raises(UnusedRouteError, match="Unused Route"):
+                self.server.assert_no_unused_routes()
+        else:
+            self.server.assert_no_unused_routes()
+
+
+@dataclass
+class _DropinModelMock:
+    url: str
+    method: str
+    body: str
+    repeat: bool | int
+    is_exc: bool = False
+
+
+class _DropinStateMachine(RuleBasedStateMachine):
+    def __init__(self) -> None:
+        super().__init__()
+        self.loop = asyncio.new_event_loop()
+        self.mock = aioresponses()
+        self.mock.start()
+        self.session = self.loop.run_until_complete(self._make_session())
+        self.mocks: list[_DropinModelMock] = []
+        self.total_calls = 0
+        self.calls_by_key: dict[tuple[str, URL], int] = {}
+
+    async def _make_session(self) -> aiohttp.ClientSession:
+        return aiohttp.ClientSession()
+
+    def teardown(self) -> None:
+        try:
+            self.loop.run_until_complete(self.session.close())
+        finally:
+            self.mock.stop()
+            self.loop.close()
+
+    @rule(
+        path=st.sampled_from(["/a", "/b", "/a?k=1"]),
+        method=st.sampled_from(["GET", "POST", "get"]),
+        repeat=st.sampled_from([False, True, 0, 2]),
+        body=st.sampled_from(["x", "y"]),
+        is_exc=st.booleans(),
+    )
+    def add_mock(
+        self, path: str, method: str, repeat: bool | int, body: str, is_exc: bool
+    ) -> None:
+        url = f"http://api.test{path}"
+        if is_exc:
+            self.mock.add(
+                url, method=method, exception=ValueError(f"err-{body}"), repeat=repeat
+            )
+        else:
+            self.mock.add(url, method=method, body=body, repeat=repeat)
+        self.mocks.append(
+            _DropinModelMock(
+                url=url, method=method.upper(), body=body, repeat=repeat, is_exc=is_exc
+            )
+        )
+
+    @rule(
+        path=st.sampled_from(["/a", "/b", "/a?k=1", "/miss"]),
+        method=st.sampled_from(["GET", "POST", "get"]),
+    )
+    def send_request(self, path: str, method: str) -> None:
+        url = f"http://api.test{path}"
+        m_upper = method.upper()
+        key = (m_upper, URL(url))
+        self.total_calls += 1
+        self.calls_by_key[key] = self.calls_by_key.get(key, 0) + 1
+
+        matched_idx = None
+        for idx, mk in enumerate(self.mocks):
+            if mk.method == m_upper and mk.url == url:
+                matched_idx = idx
+                break
+
+        async def do_req() -> tuple[int, str]:
+            async with self.session.request(method, url) as resp:
+                return resp.status, await resp.text()
+
+        if matched_idx is None:
+            with pytest.raises(
+                aiohttp.ClientConnectionError, match="Connection refused"
+            ):
+                self.loop.run_until_complete(do_req())
+        else:
+            mk = self.mocks[matched_idx]
+            if isinstance(mk.repeat, bool):
+                exhausted = not mk.repeat
+            else:
+                mk.repeat -= 1
+                exhausted = mk.repeat == 0
+            if exhausted:
+                del self.mocks[matched_idx]
+            if mk.is_exc:
+                with pytest.raises(ValueError, match=f"err-{mk.body}"):
+                    self.loop.run_until_complete(do_req())
+            else:
+                status, text = self.loop.run_until_complete(do_req())
+                assert (status, text) == (200, mk.body)
+
+    @rule()
+    def clear_mocks(self) -> None:
+        self.mock.clear()
+        self.mocks.clear()
+
+    @invariant()
+    def check_model(self) -> None:
+        assert self.mock._call_count() == self.total_calls
+        if self.total_calls == 0:
+            self.mock.assert_not_called()
+        else:
+            self.mock.assert_called()
+            if self.total_calls == 1:
+                self.mock.assert_called_once()
+            else:
+                with pytest.raises(AssertionError, match="called once"):
+                    self.mock.assert_called_once()
+        for m_upper, u in self.calls_by_key:
+            self.mock.assert_any_call(u, method=m_upper)
+
+
+def test_stateful_core_mock_server():
+    run_state_machine_as_test(
+        _CoreMockStateMachine,
+        settings=settings(
+            max_examples=15,
+            stateful_step_count=12,
+            deadline=None,
+            suppress_health_check=[HealthCheck.too_slow],
+        ),
+    )
+
+
+def test_stateful_dropin_aioresponses():
+    run_state_machine_as_test(
+        _DropinStateMachine,
+        settings=settings(
+            max_examples=15,
+            stateful_step_count=12,
+            deadline=None,
+            suppress_health_check=[HealthCheck.too_slow],
+        ),
+    )
+
+
+# --- 6. aiohttp feature matrix & network-escape checks ---
+
+
+@pytest.mark.asyncio
+async def test_secure_cookies_over_https_core_and_dropin():
+    seen: list[dict[str, str]] = []
+
+    async def set_cookie(req):
+        resp = web.Response(text="set")
+        resp.set_cookie("sid", "secret123", secure=True, path="/")
+        return resp
+
+    async def check_cookie(req):
+        seen.append(dict(req.cookies))
+        return "ok"
+
+    async with ResponsesMockServer() as srv:
+        srv.add("secure.test", "/login", "get", set_cookie)
+        srv.add("secure.test", "/profile", "get", check_cookie)
+        srv.add("secure.test", "/insecure", "get", check_cookie)
+        async with aiohttp.ClientSession() as s:
+            await (await s.get("https://secure.test/login")).read()
+            await (await s.get("https://secure.test/profile")).read()
+            await (await s.get("http://secure.test/insecure")).read()
+
+    assert seen[0].get("sid") == "secret123"
+    assert "sid" not in seen[1]
+
+    with aioresponses() as m:
+        m.get(
+            "https://secure.test/login",
+            headers={"Set-Cookie": "sid=secret456; Path=/; Secure"},
+        )
+        async with aiohttp.ClientSession() as s:
+            await (await s.get("https://secure.test/login")).read()
+            https_cookies = s.cookie_jar.filter_cookies(
+                URL("https://secure.test/profile")
+            )
+            http_cookies = s.cookie_jar.filter_cookies(
+                URL("http://secure.test/profile")
+            )
+            assert https_cookies["sid"].value == "secret456"
+            assert "sid" not in http_cookies
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("home_assistant_socket_guard")
+async def test_trust_env_proxy_and_websocket_never_escape_network(monkeypatch):
+    monkeypatch.setenv("HTTP_PROXY", "http://198.51.100.1:8080")
+    monkeypatch.setenv("HTTPS_PROXY", "http://198.51.100.1:8443")
+
+    async with ResponsesMockServer() as srv:
+        srv.add("api.test", "/env-http", "get", "http-ok")
+        srv.add("api.test", "/env-https", "get", "https-ok")
+        async with aiohttp.ClientSession(trust_env=True) as s:
+            assert await (await s.get("http://api.test/env-http")).text() == "http-ok"
+            assert (
+                await (await s.get("https://api.test/env-https")).text() == "https-ok"
+            )
+
+    with aioresponses() as m:
+        m.get("http://api.test/env-http", body="http-ok")
+        m.get("https://api.test/env-https", body="https-ok")
+        async with aiohttp.ClientSession(trust_env=True) as s:
+            assert await (await s.get("http://api.test/env-http")).text() == "http-ok"
+            assert (
+                await (await s.get("https://api.test/env-https")).text() == "https-ok"
+            )
+            with pytest.raises(
+                aiohttp.ClientConnectionError, match="Connection refused"
+            ):
+                await s.ws_connect("wss://ws.test/chat")
+
+    async with ResponsesMockServer() as srv:
+
+        async def ws_handler(request):
+            ws = web.WebSocketResponse()
+            await ws.prepare(request)
+            msg = await ws.receive_str()
+            await ws.send_str(f"echo:{msg}")
+            await ws.close()
+            return ws
+
+        srv.add("ws.test", "/chat", "get", ws_handler)
+        async with aiohttp.ClientSession() as s:
+            async with s.ws_connect("wss://ws.test/chat") as ws:
+                await ws.send_str("hi")
+                assert await ws.receive_str() == "echo:hi"
+
+
+@pytest.mark.asyncio
+async def test_redirect_matrix_302_307_308_and_relative_location():
+    async with ResponsesMockServer() as srv:
+        srv.add("api.test", "/302", "post", status=302, headers={"Location": "/dest"})
+        srv.add("api.test", "/dest", "get", "got-get")
+        srv.add(
+            "api.test",
+            "/307",
+            "post",
+            status=307,
+            headers={"Location": "https://api.test/dest-post"},
+        )
+        srv.add(
+            "api.test",
+            "/dest-post",
+            "post",
+            lambda r: r.read(),
+            body_pattern="keep-me",
+        )
+        async with aiohttp.ClientSession() as s:
+            assert (
+                await (await s.post("http://api.test/302", data=b"drop")).text()
+                == "got-get"
+            )
+            r2 = await s.post("http://api.test/307", data=b"keep-me")
+            assert (r2.url.scheme, await r2.text()) == ("https", "keep-me")
+
+    with aioresponses() as m:
+        m.post("http://api.test/308", status=308, headers={"Location": "/dest"})
+        m.post(
+            "http://api.test/dest",
+            callback=lambda u, **kw: CallbackResult(body=kw["data"]),
+        )
+        m.get("http://api.test/sub/a", status=302, headers={"Location": "../b"})
+        m.get("http://api.test/b", body="rel-ok")
+        async with aiohttp.ClientSession() as s:
+            assert (
+                await (await s.post("http://api.test/308", data=b"payload")).text()
+                == "payload"
+            )
+            assert await (await s.get("http://api.test/sub/a")).text() == "rel-ok"
+
+
+@pytest.mark.asyncio
+async def test_multipart_expect100_compression_and_sock_read_timeout():
+    received: list[dict[str, bytes]] = []
+
+    async def upload_handler(req):
+        reader = await req.multipart()
+        parts: dict[str, bytes] = {}
+        while (part := await reader.next()) is not None:
+            assert part.name is not None
+            parts[part.name] = await part.read()
+        received.append(parts)
+        return web.Response(text="uploaded")
+
+    async def zip_handler(req):
+        raw = await req.read()
+        enc = req.query.get("enc", "gzip")
+        body = (
+            gzip.compress(b"resp:" + raw)
+            if enc == "gzip"
+            else zlib.compress(b"resp:" + raw)
+        )
+        return web.Response(body=body, headers={"Content-Encoding": enc})
+
+    app = web.Application()
+    app.router.add_post("/up", upload_handler)
+    app.router.add_post("/zip", zip_handler)
+
+    async with TestServer(app) as srv, ResponsesMockServer() as mock:
+        mock.add_local_passthrough()
+        async with aiohttp.ClientSession() as s:
+            form = aiohttp.FormData()
+            form.add_field("field", "hello")
+            form.add_field(
+                "file",
+                b"\x00\x01\x02bin",
+                filename="a.bin",
+                content_type="application/octet-stream",
+            )
+            assert (
+                await (await s.post(srv.make_url("/up"), data=form)).text()
+                == "uploaded"
+            )
+            assert received[-1] == {"field": b"hello", "file": b"\x00\x01\x02bin"}
+
+            r = await s.post(
+                srv.make_url("/zip").with_query(enc="gzip"),
+                data=gzip.compress(b"hello"),
+                headers={"Content-Encoding": "gzip"},
+            )
+            assert await r.read() == b"resp:hello"
+
+        async with aiohttp.ClientSession(auto_decompress=False) as s_raw:
+            r2 = await s_raw.post(
+                srv.make_url("/zip").with_query(enc="deflate"), data=b"world"
+            )
+            assert r2.headers.get("Content-Encoding") == "deflate"
+            assert zlib.decompress(await r2.read()) == b"resp:world"
+
+    async with ResponsesMockServer() as mock:
+
+        async def echo_len(req):
+            return str(len(await req.read()))
+
+        async def slow_stream(req):
+            resp = web.StreamResponse()
+            await resp.prepare(req)
+            await resp.write(b"hi")
+            await asyncio.sleep(5)
+            return resp
+
+        mock.add("api.test", "/100", "post", echo_len)
+        mock.add("api.test", "/slow", "get", slow_stream)
+
+        async def chunks():
+            yield b"a" * 1024
+            yield b"b" * 1024
+
+        async with aiohttp.ClientSession() as s:
+            r = await s.post("http://api.test/100", data=chunks(), expect100=True)
+            assert await r.text() == "2048"
+
+        async with aiohttp.ClientSession(
+            timeout=aiohttp.ClientTimeout(sock_read=0.05)
+        ) as s:
+            with pytest.raises(TimeoutError):
+                async with s.get("http://api.test/slow") as r:
+                    await r.read()
+
+
+@pytest.mark.parametrize(
+    "raw_qs",
+    ["a", "a=", "=1", "a=1&a=2", "a[]=1&a[]=2", "a=1&", "&a=1", "k=v%26w%3Dx", "q=%00"],
+)
+@pytest.mark.asyncio
+async def test_odd_query_strings_match_in_dropin(raw_qs):
+    url = f"http://api.test/p?{raw_qs}"
+    with aioresponses() as m:
+        m.get(url, body="ok")
+        async with aiohttp.ClientSession() as s:
+            assert await (await s.get(url)).text() == "ok"
+
+
+@pytest.mark.stress
+@pytest.mark.asyncio
+async def test_stress_churn_soak_fds_and_client_errors():
+    fd_before = _open_fd_count()
+    for _ in range(50):
+        async with ResponsesMockServer() as srv:
+            srv.add("api.test", "/err", "get", ValueError("boom"), repeat=srv.INFINITY)
+            async with aiohttp.ClientSession() as s:
+                for _ in range(4):
+                    with pytest.raises(ValueError, match="boom"):
+                        await s.get("http://api.test/err")
+            assert not srv._client_errors
+    if fd_before is not None:
+        await asyncio.sleep(0.05)
+        fd_after = _open_fd_count()
+        assert fd_after is not None
+        assert fd_after - fd_before < 10
