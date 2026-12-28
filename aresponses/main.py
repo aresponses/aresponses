@@ -86,6 +86,7 @@ _AUTO_REQUEST_HEADERS = ("Accept", "Accept-Encoding", "Content-Type", "User-Agen
 _MAX_BODY_SHOWN = 200
 
 _CLIENT_ERROR_IDS = itertools.count()
+_POOL_IDS = itertools.count()
 
 
 class _PropagatedError(Exception):
@@ -121,6 +122,7 @@ def _hop_by_hop_names(headers: Any) -> frozenset[str]:
 class _AiohttpOriginals:
     create_connection: Any
     is_ssl: Any
+    connection_key: Any
     init: Any
     start: Any
     request: Any
@@ -146,8 +148,10 @@ def _install_patches() -> _AiohttpOriginals:
     orig_request = ClientSession._request
     orig_send_request_exception = Trace.send_request_exception
     orig_build_middlewares = getattr(aiohttp.client, "build_client_middlewares", None)
+    orig_connection_key = ClientRequest.connection_key
 
     class _DirectClientRequest(ClientRequest):
+        connection_key = orig_connection_key
         __init__ = orig_init
 
         def is_ssl(slf) -> bool:
@@ -160,6 +164,19 @@ def _install_patches() -> _AiohttpOriginals:
         return await _ACTIVE_SERVERS[-1]._connect(connector)
 
     TCPConnector._create_connection = _connect_to_mock  # ty: ignore[invalid-assignment]
+
+    def _connection_key_mock(_self):
+        # one pool per mock: a connection kept alive from before the mock, or
+        # from another mock, must not carry this mock's requests (nor ours later)
+        key = orig_connection_key.fget(_self)
+        pool = hash((key.proxy_headers_hash, _ACTIVE_SERVERS[-1]._pool_id))
+        if hasattr(key, "_replace"):  # a NamedTuple since aiohttp 3.10
+            return key._replace(proxy_headers_hash=pool)
+        import attr  # aiohttp 3.9: an attrs class
+
+        return attr.evolve(key, proxy_headers_hash=pool)
+
+    ClientRequest.connection_key = property(_connection_key_mock)  # ty: ignore[invalid-assignment]
 
     def _is_ssl_mock(_self):
         return False
@@ -239,6 +256,7 @@ def _install_patches() -> _AiohttpOriginals:
     _ORIGINALS = _AiohttpOriginals(
         create_connection=orig_create_connection,
         is_ssl=orig_is_ssl,
+        connection_key=orig_connection_key,
         init=orig_init,
         start=orig_start,
         request=orig_request,
@@ -259,6 +277,7 @@ def _uninstall_patches() -> None:
 
     TCPConnector._create_connection = originals.create_connection
     ClientRequest.is_ssl = originals.is_ssl
+    ClientRequest.connection_key = originals.connection_key
     ClientRequest.__init__ = originals.init
     ClientResponse.start = originals.start
     ClientSession._request = originals.request
@@ -384,7 +403,12 @@ class Route:
         self.calls = 0
 
     def _matches_metadata(self, request: BaseRequest) -> bool:
-        if not _text_matches_pattern(self.host_pattern, request.host.lower()):
+        host = request.host.lower()
+        hosts: tuple[str, ...] = (host,)
+        if "xn--" in host:  # match "exämple.com" as well as its "xn--" wire form
+            with contextlib.suppress(UnicodeError):
+                hosts = (host, host.encode().decode("idna"))
+        if not any(_text_matches_pattern(self.host_pattern, h) for h in hosts):
             return False
 
         if not self.match_querystring:
@@ -515,6 +539,7 @@ class ResponsesMockServer(BaseTestServer):
         self._passthrough_session: ClientSession | None = None
         self._originals: _AiohttpOriginals | None = None
         self._entered = False
+        self._pool_id = next(_POOL_IDS)
         super().__init__(host=host.strip("[]"), **kwargs)
 
     async def _connect(self, connector: TCPConnector) -> Any:

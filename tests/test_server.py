@@ -1716,3 +1716,53 @@ async def test_suites_can_unpack_and_rewrite_routes(aresponses):
             UnmatchedRequestError, match=r"no route matched GET foo\.com/drop"
         ):
             await session.get("http://foo.com/drop")
+
+
+def _real_app() -> web.Application:
+    async def hello(request):
+        return web.Response(text="real")
+
+    app = web.Application()
+    app.router.add_get("/hello", hello)
+    return app
+
+
+@pytest.mark.asyncio
+async def test_connections_kept_alive_from_before_the_mock_are_not_reused():
+    async with AiohttpTestServer(_real_app()) as server, aiohttp.ClientSession() as s:
+        url = server.make_url("/hello")
+        assert await (await s.get(url)).text() == "real"  # now pooled
+        async with aresponses_mod.ResponsesMockServer() as arsps:
+            arsps.add(f"{url.host}:{url.port}", "/hello", "get", "mock")
+            assert await (await s.get(url)).text() == "mock"
+        assert await (await s.get(url)).text() == "real"  # not the mock's connection
+
+
+@pytest.mark.asyncio
+async def test_nested_mock_gets_its_own_connections():
+    async with (
+        aiohttp.ClientSession() as s,
+        aresponses_mod.ResponsesMockServer() as outer,
+    ):
+        outer.add("foo.com", "/", "get", "outer", repeat=math.inf)
+        assert await (await s.get("http://foo.com/")).text() == "outer"
+        async with aresponses_mod.ResponsesMockServer() as inner:
+            inner.add("foo.com", "/", "get", "inner")
+            assert await (await s.get("http://foo.com/")).text() == "inner"
+        assert await (await s.get("http://foo.com/")).text() == "outer"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("pattern", "url"),
+    [
+        ("exämple.com", "http://exämple.com/"),
+        ("xn--exmple-cua.com", "http://exämple.com/"),
+        (re.compile(r".*\.exämple\.com"), "http://api.exämple.com/"),
+        ("exämple.com:8080", "http://exämple.com:8080/"),
+    ],
+)
+async def test_non_ascii_hosts_match(aresponses, pattern, url):
+    aresponses.add(pattern, "/", "get", "x")
+    async with aiohttp.ClientSession() as session, session.get(url) as response:
+        assert await response.text() == "x"
