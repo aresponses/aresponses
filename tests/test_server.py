@@ -1893,3 +1893,93 @@ async def test_cancel_during_connect_does_not_leak_sockets(monkeypatch, stage):
         monkeypatch.undo()
         async with aiohttp.ClientSession() as session:
             assert await (await session.get("http://api.test/")).text() == "ok"
+
+
+@pytest.mark.asyncio
+async def test_custom_route_subclass_uses_overridden_matches(aresponses):
+    class PrefixRoute(aresponses_mod.Route):
+        async def matches(self, request):
+            return request.path.startswith("/custom/")
+
+    aresponses.add(route=PrefixRoute(), response="from-custom")
+    async with aiohttp.ClientSession() as session:
+        assert (
+            await (await session.get("http://api.test/custom/123")).text()
+            == "from-custom"
+        )
+        with pytest.raises(UnmatchedRequestError, match="no route matched"):
+            await session.get("http://api.test/other")
+
+
+@pytest.mark.asyncio
+async def test_add_rejects_headers_with_stream_response_and_callable_stream(aresponses):
+    with pytest.raises(TypeError, match="cannot be combined"):
+        aresponses.add(
+            "api.test", "/", "get", web.Response(text="x"), headers={"X": "1"}
+        )
+
+    aresponses.add(
+        "api.test",
+        "/cb",
+        "get",
+        lambda req: web.Response(text="x"),
+        headers={"X": "1"},
+    )
+    async with aiohttp.ClientSession() as session:
+        with pytest.raises(TypeError, match="cannot be combined"):
+            await session.get("http://api.test/cb")
+
+
+@pytest.mark.asyncio
+async def test_assert_called_in_order_reports_first_unordered_route(aresponses):
+    aresponses.add("api.test", "/a", "get", "a")
+    aresponses.add("api.test", "/b", "get", "b")
+    aresponses.add("api.test", "/c", "get", "c")
+    async with aiohttp.ClientSession() as session:
+        assert await (await session.get("http://api.test/b")).text() == "b"
+        assert await (await session.get("http://api.test/c")).text() == "c"
+        assert await (await session.get("http://api.test/a")).text() == "a"
+    with pytest.raises(UnorderedRouteCallError, match=r"path=/b"):
+        aresponses.assert_called_in_order()
+
+
+@pytest.mark.asyncio
+async def test_explicit_match_querystring_false_ignores_query(aresponses):
+    aresponses.add("api.test", "/items?raw", "get", "ok", match_querystring=False)
+    async with aiohttp.ClientSession() as session:
+        # literal %3F in path decodes to "?" in request.path; query string is ignored
+        r = await session.get("http://api.test/items%3Fraw?ignored=1")
+        assert await r.text() == "ok"
+
+
+@pytest.mark.asyncio
+async def test_timeout_error_with_and_without_errno(aresponses):
+    aresponses.add("api.test", "/plain", "get", TimeoutError("plain timeout"))
+    aresponses.add("api.test", "/errno", "get", TimeoutError(110, "ETIMEDOUT"))
+    async with aiohttp.ClientSession() as session:
+        with pytest.raises(TimeoutError, match="plain timeout") as exc1:
+            await session.get("http://api.test/plain")
+        assert type(exc1.value) is TimeoutError
+        with pytest.raises(TimeoutError, match="ETIMEDOUT") as exc2:
+            await session.get("http://api.test/errno")
+        assert type(exc2.value) is TimeoutError
+
+
+@pytest.mark.asyncio
+async def test_build_client_middlewares_restored_after_exit():
+    orig = getattr(aiohttp.client, "build_client_middlewares", None)
+    async with aresponses_mod.ResponsesMockServer() as arsps:
+        if orig is not None:
+            assert aiohttp.client.build_client_middlewares is not orig
+            arsps.add("api.test", "/ok", "get", "ok")
+
+            async def failing_middleware(req, handler):
+                await handler(req)
+                raise OSError("middleware-own-error")
+
+            async with aiohttp.ClientSession(
+                middlewares=(failing_middleware,)
+            ) as session:
+                with pytest.raises(OSError, match="middleware-own-error"):
+                    await session.get("http://api.test/ok")
+    assert getattr(aiohttp.client, "build_client_middlewares", None) is orig
