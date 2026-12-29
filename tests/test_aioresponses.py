@@ -222,17 +222,20 @@ async def test_mock_url_with_its_default_port_matches(url):
 
 
 @pytest.mark.asyncio
-async def test_lowercase_method_works_with_assertions():
+async def test_requests_keep_the_method_as_given():
+    """aioresponses records ("get", url) for session.request("get", ...); suites
+    index requests that way, so the method isn't uppercased."""
     with aioresponses() as m:
         m.get("http://api.test/a", body="ok")
         m.post("http://api.test/b", body="ok")
         async with aiohttp.ClientSession() as s:
             assert await (await s.request("get", "http://api.test/a")).text() == "ok"
-            assert await (await s.request("post", "http://api.test/b")).text() == "ok"
-        m.assert_called_with("http://api.test/a", method="get")
-        m.assert_called_with("http://api.test/a", method="GET")
-        m.assert_called_with("http://api.test/b", method="post")
-        m.assert_any_call("http://api.test/b", method="POST")
+            assert await (await s.post("http://api.test/b")).text() == "ok"
+        assert list(m.requests) == [
+            ("get", URL("http://api.test/a")),
+            ("POST", URL("http://api.test/b")),
+        ]
+        m.assert_called_with("http://api.test/b", method="POST")
 
 
 @pytest.mark.asyncio

@@ -395,13 +395,13 @@ class aioresponses:
 
         if session.headers:
             kwargs["headers"] = session._prepare_headers(kwargs.get("headers"))
-        method_upper = method.upper()
-        record = _request_call(method_upper, *args, **kwargs)
+        record = _request_call(method, *args, **kwargs)
         call_id = str(next(_CALL_IDS))
         loop = asyncio.get_running_loop()
         kwargs_seen = {"allow_redirects": True, **kwargs}
         with self._lock:
-            self.requests.setdefault((method_upper, url), []).append(record)
+            # the method as given, like aioresponses: suites look up ("get", url)
+            self.requests.setdefault((method, url), []).append(record)
             self._calls[call_id] = _Call(loop, url, kwargs_seen, record)
         headers = CIMultiDict(kwargs.get("headers") or {})
         headers[_CALL_HEADER] = call_id
