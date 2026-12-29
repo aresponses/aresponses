@@ -276,7 +276,7 @@ Not supported: `CallbackResult(response_class=...)`.
   - **create pull request**
 
 ### Updating package on pypi
-  - `gh release create vX.Y.Z --generate-notes` - CI publishes to pypi
+  - `gh release create X.Y.Z --target master --generate-notes` - CI publishes to pypi
 
 
 ## Changelog

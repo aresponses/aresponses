@@ -15,7 +15,7 @@ All logic is in `aresponses/main.py`.
  - `make test` run tests
  - `make check` run all checks (format, lint, typecheck, test)
  - `make compat` run other projects' test suites against this checkout, in Docker (by hand, before releases; see `tools/compat/README.md`)
- - `gh release create vX.Y.Z --generate-notes` release; CI publishes to PyPI
+ - `gh release create X.Y.Z --target master --generate-notes` release; CI publishes to PyPI
 
 ### Code Conventions
 
