@@ -254,6 +254,8 @@ few places:
   them twice.
 - Closing the session inside a callback aborts the request in flight with
   `Connector is closed`, as it would for a real request.
+- A `passthrough` request that redirects to a URL outside `passthrough` is
+  answered by the mocks, not the real host.
 
 Not supported: `CallbackResult(response_class=...)`.
 
@@ -275,6 +277,24 @@ Not supported: `CallbackResult(response_class=...)`.
 
 
 ## Changelog
+
+#### 3.2.0
+- feature: `aresponses.aioresponses`, a drop-in replacement for
+  [aioresponses](https://github.com/pnuckowski/aioresponses) backed by a real
+  aiohttp server
+- feature: passthrough streams responses that have no `Content-Length`
+  (server-sent events, long polling)
+- fix: requests reach the mock over an in-process socket pair instead of a
+  listening port, so they work under socket blockers such as Home Assistant's
+  test plugin. `ResponsesMockServer.port` is now `None` and `make_url()` raises.
+- fix: each mock gets its own connection pool, so keep-alive connections never
+  leak into or out of a mock
+- fix: `pytest.fail()` and `pytest.skip()` in a handler reach the test instead
+  of being swallowed and the request retried into the next route
+- fix: match non-ASCII (IDNA) hosts, paths starting with `//`, and requests
+  sent through `proxy=`
+- fix: nested and concurrent mocks, including from several threads, install
+  and restore aiohttp's patches correctly
 
 #### 3.1.0
 - feature: requests that don't match a route raise `UnmatchedRequestError` (a
