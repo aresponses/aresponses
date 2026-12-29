@@ -242,7 +242,10 @@ few places:
   error inside a streamed upload arrives wrapped in `ClientConnectionError`.
   Callbacks get a streamed upload's bytes, or a file upload as a `BytesIO`,
   as `data`. A request that promises more bytes than it sends waits for them,
-  as a real server would.
+  as a real server would (forever, if the request has no timeout).
+- Other tasks get to run while a mocked request is in flight, as with a real
+  request. A test that sends a request and only afterwards starts waiting for
+  a reply that another task delivers can miss that reply.
 - aiohttp's own rules apply: a session can't be used from another event loop,
   its timeouts run on the loop's clock (so tests that fake that clock can trip
   them), and URLs it rejects (no host, or a scheme other than http/https)
