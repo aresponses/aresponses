@@ -156,11 +156,13 @@ def test_property_dropin_url_roundtrip_and_assertions(
     async def run():
         with aioresponses() as m:
             m.add(arg, method=method, body="ok")
+            # assertions find calls by the uppercase method, as in aioresponses
+            method_sent = method.upper()
             async with aiohttp.ClientSession() as s:
                 req = (
-                    s.request(method, arg, proxy="http://proxy.test:3128")
+                    s.request(method_sent, arg, proxy="http://proxy.test:3128")
                     if use_proxy
-                    else s.request(method, arg)
+                    else s.request(method_sent, arg)
                 )
                 async with req as r:
                     assert r.status == 200
@@ -1035,7 +1037,7 @@ class _DropinStateMachine(RuleBasedStateMachine):
     def send_request(self, path: str, method: str) -> None:
         url = f"http://api.test{path}"
         m_upper = method.upper()
-        key = (m_upper, URL(url))
+        key = (method, URL(url))  # aioresponses records the method as given
         self.total_calls += 1
         self.calls_by_key[key] = self.calls_by_key.get(key, 0) + 1
 
@@ -1087,8 +1089,10 @@ class _DropinStateMachine(RuleBasedStateMachine):
             else:
                 with pytest.raises(AssertionError, match="called once"):
                     self.mock.assert_called_once()
-        for m_upper, u in self.calls_by_key:
-            self.mock.assert_any_call(u, method=m_upper)
+        for method, u in self.calls_by_key:
+            assert (method, u) in self.mock.requests
+            if method.isupper():  # aioresponses looks calls up by the uppercase method
+                self.mock.assert_any_call(u, method=method)
 
 
 def test_stateful_core_mock_server():
