@@ -16,3 +16,4 @@ pip-wheel-metadata/
 notes/**
 notes
 .hypothesis/
+tools/compat/.work/

@@ -25,6 +25,10 @@ test:  ## Run the tests.
 
 check: autoformat lint typecheck test ## Run all checks.
 
+compat:  ## Run the short compatibility check against other projects, in Docker (not in check).
+	python3 -I tools/compat/compat.py run --short
+	python3 -I tools/compat/compat.py run --short --dropin
+
 install-uv:  # Install uv if not already installed
 	@if ! uv --help >/dev/null 2>&1; then \
 		echo "Installing uv..."; \

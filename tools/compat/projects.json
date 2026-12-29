@@ -1,0 +1,476 @@
+[
+ {
+  "repo": "aiogram/aiogram",
+  "commit": "5071b9ba0c982d369ef000334b7c51434c8475b6",
+  "short": true
+ },
+ {
+  "repo": "love-apples/maxapi",
+  "commit": "3a295f96c5a7719ee1a1660fe86e80510600793b",
+  "install": "uv sync --frozen --all-extras --all-groups --python 3.13 || uv sync --all-extras --all-groups --python 3.13"
+ },
+ {
+  "repo": "awslabs/aws-embedded-metrics-python",
+  "commit": "826d548a21b61648556c871eb54b2d074512f169"
+ },
+ {
+  "repo": "bachya/pytile",
+  "commit": "331d5ba312ef802d4d07809d907deca102c45695"
+ },
+ {
+  "repo": "jrester/tesla_powerwall",
+  "commit": "61316861ae7b14adcdf9d5e4e533d3a2d8cc2f66"
+ },
+ {
+  "repo": "The-AI-Alliance/gofannon",
+  "commit": "5c0fb14ca679dc7f4b6d08a77a22a1c3d272698d"
+ },
+ {
+  "repo": "K1rL3s/aliceio",
+  "commit": "fe6398f0839054dc9438872e9733ba0df85f5668"
+ },
+ {
+  "repo": "ctalkington/python-ipp",
+  "commit": "8ab238fe3a74dc1212394542a98260052e420acf"
+ },
+ {
+  "repo": "easypro-tech/brs-xss",
+  "commit": "116f4c5a0a3d8b80867fc09b006707a5867d5a38"
+ },
+ {
+  "repo": "dgzlopes/cloud-detect",
+  "commit": "8b1eb1b0257a9d3ed602c1da78c4ff277a3c72ac"
+ },
+ {
+  "repo": "bachya/aioambient",
+  "commit": "423e7f6ef713098d1bc4718a0c939efd4de80e69"
+ },
+ {
+  "repo": "bretterer/rivian-python-client",
+  "commit": "b1cf0664a27dde9135c512f239d22f6e4576cfdc"
+ },
+ {
+  "repo": "home-assistant-libs/forecast_solar",
+  "commit": "717e6fb6ec8e25832bd809814b7473235d94e05e",
+  "short": true
+ },
+ {
+  "repo": "fredrike/pydaikin",
+  "commit": "ae3884014cf7c7e6e24c3e29e4263bb4ab4e7dc8"
+ },
+ {
+  "repo": "ludeeus/aiogithubapi",
+  "commit": "bcdb7c01703da973f698f8844bb2a649faeb47db"
+ },
+ {
+  "repo": "klaasnicolaas/python-energyzero",
+  "commit": "e29cb58dfdb9812ce382b0e28cec1e147336aae8"
+ },
+ {
+  "repo": "homewizard/python-homewizard-energy",
+  "commit": "1bcddab2b641df553118f5a92d0937dc87d56c2d"
+ },
+ {
+  "repo": "evanjd/python-logi-circle",
+  "commit": "f52101989148325bcfe69655c1faada2e0749111"
+ },
+ {
+  "repo": "bachya/aiolinkding",
+  "commit": "3f7f28ce9c1ef727d95223670808df3cdfecf210"
+ },
+ {
+  "repo": "einarhauks/tesla-wall-connector",
+  "commit": "1cd34af0acac47ccba68fbf13c9564cef679721e"
+ },
+ {
+  "repo": "nolar/kmock",
+  "commit": "1c10d36916b83eea4b463a3e621e431dc07866d6",
+  "short": true
+ },
+ {
+  "repo": "bachya/pyiqvia",
+  "commit": "bfda217d9821fecb317b21cf58bee2020ce0664a"
+ },
+ {
+  "repo": "bachya/aioflo",
+  "commit": "1731a75dfbe652024d0a335f562996b97162b1e4"
+ },
+ {
+  "repo": "tkdrob/aiopyarr",
+  "commit": "683c4a2dccf12d44198904eda8473e2031fe31fc"
+ },
+ {
+  "repo": "sphericalpm/lektorium",
+  "commit": "da4818434293a079df6ea0b879c820a8c47fa5a0"
+ },
+ {
+  "repo": "acesyde/hassio_mylight_integration",
+  "commit": "adca7330df212df786c8c8264e8ec86df5aa5f73"
+ },
+ {
+  "repo": "bachya/regenmaschine",
+  "commit": "1c530f75d22a3917bf608fc14752f8adbc3db6a0"
+ },
+ {
+  "repo": "klaasnicolaas/python-p1monitor",
+  "commit": "6d3c059d1ff50c73c9aa5411f4876c96017fc528"
+ },
+ {
+  "repo": "andrey-git/pysensibo",
+  "commit": "2a5e3299a4c7499315667b8d5384ca522f0b0950"
+ },
+ {
+  "repo": "mobility-lab-vsb/skoda-public-api",
+  "commit": "4f352fa5b3568e3d2654fd1a48433ec8d2fc8a96"
+ },
+ {
+  "repo": "mdz/python-smarttub",
+  "commit": "ed4f8f077978042feff6c9d818a5487990e5b559"
+ },
+ {
+  "repo": "killer0071234/python-zamg",
+  "commit": "38ca904151810048abd53000b44a1f681a4fde16"
+ },
+ {
+  "repo": "HiDiHo01/python-frank-energie",
+  "commit": "3666506ddea26a5a7fdf653dd44244008ef65a4a",
+  "short": true
+ },
+ {
+  "repo": "bachya/aiopinboard",
+  "commit": "38e3b002cfa08edb7cdbb140f0ceed4484607ebf"
+ },
+ {
+  "repo": "smlight-tech/pysmlight",
+  "commit": "022f75d7a8b61614b4c773f55bd2f0054cbc1a8a",
+  "short": true
+ },
+ {
+  "repo": "klaasnicolaas/python-omnikinverter",
+  "commit": "b8f6a7f09bd7c696291f4507167b3c6ae951f06c"
+ },
+ {
+  "repo": "bachya/pyairvisual",
+  "commit": "3ef03a518134a8aeeb5d0bdc825a01e19cbaebdb"
+ },
+ {
+  "repo": "bendikrb/podme_api",
+  "commit": "90ea081a9eaa288c8a54afbb5a76c416b3de6285",
+  "short": true
+ },
+ {
+  "repo": "erwindouna/pyportainer",
+  "commit": "7c4279115fda6eeaeb540a54a82516fc2edd1bd8"
+ },
+ {
+  "repo": "ctalkington/python-rokuecp",
+  "commit": "16c54197bce99892173b5964b07bfb8bec399280"
+ },
+ {
+  "repo": "Moustachauve/pytechnove",
+  "commit": "010afc0508859987cb3896f4fcfa2808e631fb0b"
+ },
+ {
+  "repo": "eifinger/aioweenect",
+  "commit": "ee3e8df1b8eb4f80fdbd5307f55b66e385a42f16"
+ },
+ {
+  "repo": "klaasnicolaas/python-nednl",
+  "commit": "bc8fa090169ced36541a0d84eba80fffb11e5e0d"
+ },
+ {
+  "repo": "shaiu/pyseventeentrack",
+  "commit": "a77c7c4ac2aad10ad2157fc4c2b011c137b4bf95"
+ },
+ {
+  "repo": "klaasnicolaas/python-gridnet",
+  "commit": "b3072bbd8c479ac9179a86ab5176dba405bcc879"
+ },
+ {
+  "repo": "bachya/pyopenuv",
+  "commit": "198d1daebd466b06f1eda042e5fa22761d24ac35"
+ },
+ {
+  "repo": "ludeeus/pyhaversion",
+  "commit": "0126a9ada3a472e0afa515335b1e5d65c709a6c6"
+ },
+ {
+  "repo": "klaasnicolaas/python-easyenergy",
+  "commit": "c0958974a0d0d493ea2ab30e4e693705efe7cf62"
+ },
+ {
+  "repo": "liudger/python-bsblan",
+  "commit": "edd4ebddc7e260e30e31692b0bbfbc21de5bcbef",
+  "short": true
+ },
+ {
+  "repo": "klaasnicolaas/python-odp-amsterdam",
+  "commit": "283adf24c1afc78c8c09f62bc5b639187e0543e0"
+ },
+ {
+  "repo": "joostlek/python-youtube",
+  "commit": "5f1abdaa18f41c28d5213fbe9c4040fa4c192bfe"
+ },
+ {
+  "repo": "klaasnicolaas/python-autarco",
+  "commit": "e21ceffb4f6f83232fa2270c112f230074d1fa8a"
+ },
+ {
+  "repo": "erwindouna/truelayer2firefly",
+  "commit": "6aabf0e6e302d9accc8e3c39b68a3638ac27b05d"
+ },
+ {
+  "repo": "Moustachauve/python-hotspring",
+  "commit": "878f7d7340cf871182d8394645406819af968b4f"
+ },
+ {
+  "repo": "ludeeus/pyuptimerobot",
+  "commit": "f6deae431528870b611e3cb22ede0a7501de21ee"
+ },
+ {
+  "repo": "klaasnicolaas/python-muenster",
+  "commit": "fc3d780b6d6272a11160ae9a34d3515bfabb8de3"
+ },
+ {
+  "repo": "klaasnicolaas/python-hamburg",
+  "commit": "a3cdc537a2f610d1b4b1a70f5f509ce4a80c67d2"
+ },
+ {
+  "repo": "klaasnicolaas/python-solcast-pv",
+  "commit": "2d67ac2cac5c17c02c4bb86aea8d1af3e8a3e42e"
+ },
+ {
+  "repo": "bachya/aionotion",
+  "commit": "5ab1283e968b9b74091394b589b0671b8e7af892"
+ },
+ {
+  "repo": "robbinjanssen/python-ojmicroline-thermostat",
+  "commit": "b7943012e92ad7857f526f8aa55619cf2dbe8488"
+ },
+ {
+  "repo": "klaasnicolaas/python-dusseldorf",
+  "commit": "f533e45174e933b4b614c2d515230ce85456a23a"
+ },
+ {
+  "repo": "klaasnicolaas/python-dresden",
+  "commit": "f342cb683c6aba9d765fad926777ce2cda5f085a"
+ },
+ {
+  "repo": "klaasnicolaas/python-spoolman",
+  "commit": "1095f3f386ed9c067730dad194383f8fb0da2c43"
+ },
+ {
+  "repo": "ludeeus/pylaunches",
+  "commit": "f21f1edd96618b81475fd3fb7b79e41554ac5810"
+ },
+ {
+  "repo": "YeomansIII/dompower",
+  "commit": "d095fa2351df4e6415347e5ebe730134eeafcb34"
+ },
+ {
+  "repo": "bachya/aiorecollect",
+  "commit": "b33ae9b7acf07a3875ca26ee8273d88d41712e83"
+ },
+ {
+  "repo": "FredrikM97/py-surepetcare",
+  "commit": "b5284ffaa5b5a0f7fac8ecfd67797e55d945a8f2",
+  "short": true
+ },
+ {
+  "repo": "bachya/aiowatttime",
+  "commit": "54ba51f51fe6ceb479bd27979dfaa5acaa4c216b"
+ },
+ {
+  "repo": "erwindouna/pyfirefly",
+  "commit": "d56b9917bd04e10405fd648c757c71869ed8f598"
+ },
+ {
+  "repo": "woorari/SurePet_SmartHome",
+  "commit": "43af38e2a415af13e4662f1a8de3ae0e61bdb901"
+ },
+ {
+  "repo": "mccalpink/maxogram",
+  "commit": "80b380e8e78cfe1db65db31486ae72b5bdd42b8d"
+ },
+ {
+  "repo": "wonderslug/aiomodernforms",
+  "commit": "5040e696fbe400414ee87c913c69d61c1b476070"
+ },
+ {
+  "repo": "erwindouna/aiomelcloudhome",
+  "commit": "52e035ffc759b4baf8569a88b239981ba1aed0ca"
+ },
+ {
+  "repo": "DOFER998/aioplatega",
+  "commit": "36690c86e47a00a7d6d64e5ea33c5a53e67366d5"
+ },
+ {
+  "repo": "klaasnicolaas/python-namur",
+  "commit": "69e9bd81ec646f7e57ee0b51ea2841a4a7631ba2"
+ },
+ {
+  "repo": "thiagosalvatore/pyrser",
+  "commit": "2ce0a144bea5f6249e918b8da618910eb8262843"
+ },
+ {
+  "repo": "acesyde/hassio_agur_integration",
+  "commit": "8d81ba5a4353309d1f9c5e49c2120382fcd20bdc"
+ },
+ {
+  "repo": "febdaynik/aiogram2_fork",
+  "commit": "24d89eaa323200cd426437fe8e4e4c8ffafa0478"
+ },
+ {
+  "repo": "ludeeus/pyaftership",
+  "commit": "12050e89727e50b813af099abe6806aeb1d55b5a"
+ },
+ {
+  "repo": "klaasnicolaas/python-antwerpen",
+  "commit": "191a8b8543d7a8b8b81213269baf8c89a95844b2"
+ },
+ {
+  "repo": "vol1ura/parkrun_bot",
+  "commit": "2240ffc08297113405aae40c8854007814d45b67"
+ },
+ {
+  "repo": "ShashkovS/vmsh_tasks_bot",
+  "commit": "204d82d7c9f625716ed2569bedaaad2c79b692d6"
+ },
+ {
+  "repo": "golles/tomtom-apis-python",
+  "commit": "777f4e2391ac24d7928d874e3e9f383065c04003"
+ },
+ {
+  "repo": "daxingplay/vaillant-plus-cn-api",
+  "commit": "3de16f68e6f056d8e998d125fe3066068957bda5"
+ },
+ {
+  "repo": "merion-academy/python-advanced-tasks-solutions",
+  "commit": "3c0703ef3a1066c5e55309fc80900dd19c4316d8"
+ },
+ {
+  "repo": "SuperFeda/aioheleket",
+  "commit": "451aeba0372773865fc28ee4ddf5199e305012a7"
+ },
+ {
+  "repo": "eifinger/here_routing",
+  "commit": "831753c26dee602293fa85718b9fd4bd2414866b"
+ },
+ {
+  "repo": "klaasnicolaas/python-eindhoven",
+  "commit": "5f8ab4718fd8a56ad23e865f233229c6f6cc0ad4"
+ },
+ {
+  "repo": "klaasnicolaas/python-powerfox",
+  "commit": "d07709b05ac4085284030d26537f9975b161f0ca"
+ },
+ {
+  "repo": "bendikrb/kassalappy",
+  "commit": "45ebc57c8f58c02d8d2d3eb0a1affe34c3df9b1c"
+ },
+ {
+  "repo": "erwindouna/aioseafile",
+  "commit": "ed08146e166fbc8a5ab8679b175b1226da355529"
+ },
+ {
+  "repo": "bachya/aioridwell",
+  "commit": "ccc690751527fea422787910f8a769560e29d137"
+ },
+ {
+  "repo": "ptr727/aiopurpleair",
+  "commit": "f52c106cf75bdf6ecd31d454241427d8442a3433"
+ },
+ {
+  "repo": "klaasnicolaas/python-arnhem",
+  "commit": "44dd0d7c33d708f7deabb63c33df2b8b77e601e2"
+ },
+ {
+  "repo": "woutercoppens/pyhaopenmotics-v2",
+  "commit": "78be38d0e31114106da61b2dc8ce65806a7199cf"
+ },
+ {
+  "repo": "bendikrb/politikontroller-py",
+  "commit": "1a81d9b4d509b95e375a98a477fd2230e830601c"
+ },
+ {
+  "repo": "zackbcom/fppclient",
+  "commit": "6ee0f7db8595253fb12c8f43ab3f6e400283d9a6"
+ },
+ {
+  "repo": "sigvardbratlie/sibr-api",
+  "commit": "8f356f8eee7ead72b645caef5fec8ba48d62eeec"
+ },
+ {
+  "repo": "tcareyintx/aioskybellgen",
+  "commit": "dd30fbb1d69b71c11b53417ac3704ed38b9b5b50"
+ },
+ {
+  "repo": "KRoperUK/give-blood-py",
+  "commit": "7982b041d72aa20c9c0d07180f9f3936a700fc72"
+ },
+ {
+  "repo": "apache/rai-governor",
+  "commit": "443abf942c180364fe24d0d52832a5b21289c18a"
+ },
+ {
+  "repo": "erwindouna/aiojumbo",
+  "commit": "0e1f4eb480ec9a6a6de407837d4ca063759b0425"
+ },
+ {
+  "repo": "klaasnicolaas/python-weerlive",
+  "commit": "ac42d16305f6178eb3e6f968eb140c77b1619701"
+ },
+ {
+  "repo": "klaasnicolaas/python-odp-gent",
+  "commit": "550122ad563c66a8165ff62b856d9b4627000b2a"
+ },
+ {
+  "repo": "erwindouna/pyzonneplan",
+  "commit": "e986ffa28c91132e779a485c674316bed4af089c"
+ },
+ {
+  "repo": "vladosik24/DurakUkraineBot",
+  "commit": "9fe6cb940d5d03199b38455618f677f2e65cfe3a"
+ },
+ {
+  "repo": "eifinger/here_transit",
+  "commit": "a6fa90701e821b76fa9714d9a1992dacbf4c8cd0"
+ },
+ {
+  "repo": "bachya/aiopurpleair",
+  "commit": "b593f1f321ce608282fe60947bde4341165d8a5a"
+ },
+ {
+  "repo": "gresrun/aiocentriconnect",
+  "commit": "3c9949451e1efb0e0ed3967732b5f12391894757"
+ },
+ {
+  "repo": "klaasnicolaas/python-eiswarnung",
+  "commit": "adf46266da657b89b38bf4c1594ae76e59f28242"
+ },
+ {
+  "repo": "robemmerson/ha-garmin-dive",
+  "commit": "3c994669e898502ee420dbea22d37c6de409c1d3"
+ },
+ {
+  "repo": "joostlek/python-worldtides",
+  "commit": "3667a28e9f0a0695b96ad174d2c4062e3c65a0c1"
+ },
+ {
+  "repo": "astephon88/brewblox-brewfather-uploader",
+  "commit": "246f3df5b48a6edf50c6eb95e66238ac5734eecb"
+ },
+ {
+  "repo": "slovdahl/python-spothinta-api",
+  "commit": "d3a7996496158af462ab7eb17e3087127709f737",
+  "short": true
+ },
+ {
+  "repo": "mderasse/python-bopi",
+  "commit": "2b95a22e8045bd5506590887a979ec1c024eae0a"
+ },
+ {
+  "repo": "superbeetle1973/alexapy-secure",
+  "commit": "f04b5b7332c680480020fe2ff1b870c4866d3639"
+ }
+]

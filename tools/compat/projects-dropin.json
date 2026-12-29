@@ -1,0 +1,52 @@
+[
+ {
+  "repo": "miaucl/cookidoo-api",
+  "commit": "862f53e",
+  "short": true
+ },
+ {
+  "repo": "skodaconnect/myskoda",
+  "commit": "be75f74",
+  "short": true
+ },
+ {
+  "repo": "mbillow/python-chargepoint",
+  "commit": "7257164",
+  "short": true
+ },
+ {
+  "repo": "puddly/python-nanokvm",
+  "commit": "00db8af",
+  "short": true
+ },
+ {
+  "repo": "Python-roborock/python-roborock",
+  "commit": "66cc5bc",
+  "short": true
+ },
+ {
+  "repo": "tus/tus-py-client",
+  "commit": "29ac5ec",
+  "short": true
+ },
+ {
+  "repo": "matrix-nio/matrix-nio",
+  "commit": "2c13bf1aa91ab45a6371ded01e32a1a9bd1b6cfc",
+  "short": true
+ },
+ {
+  "repo": "sammchardy/python-binance",
+  "commit": "354978bb2798344bab5a1bf5966ab66f19448640",
+  "short": true
+ },
+ {
+  "repo": "miaucl/bring-api",
+  "commit": "f7622d1a692e81cd9b2e2a2142ac8837807912a9",
+  "short": true
+ },
+ {
+  "repo": "pyenphase/pyenphase",
+  "commit": "7779916e4b4b0b52eb9d12594b71353f7cc65ef6",
+  "short": true
+ }
+]
